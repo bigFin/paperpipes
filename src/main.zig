@@ -14,12 +14,13 @@ const eq = std.mem.eql;
 const usage =
     \\runepaper-pipes [--screensaver] [--output NAME] [--frame-rate FPS]
     \\  [--seed U64] [--freeze-at N] [--joints classic|mixed] [--theme classic|jade]
-    \\  [--no-msaa] [--export-still-png WIDTH HEIGHT > still.png]
+    \\  [--no-msaa] [--status-fd FD | --export-still-png WIDTH HEIGHT > still.png]
     \\
 ;
 const Options = struct {
     overlay: bool = false,
     output: ?[]const u8 = null,
+    status_fd: ?i32 = null,
     fps: u32 = 30,
     seed: ?u64 = null,
     freeze: ?usize = null,
@@ -48,6 +49,11 @@ const Options = struct {
             if (eq(u8, key, "--output")) {
                 if (value.len == 0 or std.mem.startsWith(u8, value, "--")) return error.InvalidOutput;
                 o.output = value;
+            } else if (eq(u8, key, "--status-fd")) {
+                for (value) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidStatusFd;
+                const fd = std.fmt.parseInt(u31, value, 10) catch return error.InvalidStatusFd;
+                if (fd < 3 or o.status_fd != null) return error.InvalidStatusFd;
+                o.status_fd = fd;
             } else if (eq(u8, key, "--seed")) {
                 o.seed = try std.fmt.parseInt(u64, value, 10);
             } else if (eq(u8, key, "--frame-rate")) {
@@ -68,7 +74,44 @@ const Options = struct {
                 o.size = .{ .w = w, .h = h };
             } else return error.UnknownOption;
         }
+        if (o.status_fd != null and o.size != null) return error.InvalidStatusFd;
         return o;
+    }
+};
+
+const Status = struct {
+    const Event = enum { waiting, ready };
+    fd: ?i32,
+    signal: i32,
+    last: ?Event = null,
+
+    fn update(s: *Status, selected: bool, all_committed: bool) !void {
+        const fd = s.fd orelse return;
+        if (selected and !all_committed) return;
+        const next: Event = if (selected) .ready else .waiting;
+        if (s.last == next) return;
+        var line: []const u8 = if (selected) "READY\n" else "WAITING_FOR_OUTPUT\n";
+        // Keep shutdown responsive even when the supervisor's pipe is full.
+        var fds = [_]posix.pollfd{
+            .{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 },
+            .{ .fd = s.signal, .events = posix.POLL.IN, .revents = 0 },
+        };
+        while (line.len != 0) {
+            _ = try posix.poll(&fds, -1);
+            if (fds[1].revents != 0) return;
+            // posix.write retries EINTR.
+            const n = posix.write(fd, line) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                error.BrokenPipe => {
+                    s.fd = null;
+                    return;
+                },
+                else => return err,
+            };
+            if (n == 0) return error.WriteZero;
+            line = line[n..];
+        }
+        s.last = next;
     }
 };
 fn logicalAxis(mode: u32, factor: u64, fallback: u32) u32 {
@@ -80,6 +123,7 @@ const Output = struct {
     proxy: *wl.Output,
     name: ?[]u8 = null,
     ready: bool = false,
+    committed: bool = false,
     removed: bool = false,
     closed: bool = false,
     dirty: bool = true,
@@ -304,7 +348,7 @@ fn wait(display: *wl.Display, signal: i32, timeout: i32) !bool {
     }
     return false;
 }
-fn live(opts: Options, sim: *model.Model, m: *Mesh, signal: i32) !void {
+fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
     const display = try wl.Display.connect(null);
     defer display.disconnect();
     var r = try gl.Renderer.init(@ptrCast(display), opts.msaa);
@@ -326,38 +370,52 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, signal: i32) !void {
         var active = false;
         const closed = env.retire(&r, Output.destroy);
         var selected = false;
+        var all_committed = true;
         for (env.outputs.items) |o| {
             if (!o.ready) continue;
             if (opts.output) |name| if (!eq(u8, name, o.name orelse "")) continue;
             selected = true;
             if (o.surface == null) try o.open(&env, opts.overlay);
-            if (o.width == 0 or o.height == 0) continue;
+            if (o.width == 0 or o.height == 0) {
+                all_committed = false;
+                continue;
+            }
             // Don't let a covered output hold up the others. If none can
             // accept a frame, block until the compositor wakes us.
             if (o.pending != null and !o.dirty) continue;
             if (!active and tick) sim.step();
             active = true;
-            if (o.dirty or tick) try o.render(&r, m, sim);
+            if (o.dirty or tick) {
+                try o.render(&r, m, sim);
+                if (opts.status_fd != null and !o.committed) {
+                    // EGL has swapped the buffer, unlike the empty commit in open().
+                    o.surface.?.commit();
+                    o.committed = true;
+                }
+            }
+            all_committed = all_committed and o.committed;
         }
-        if (opts.overlay and closed and !selected) return;
+        if (opts.status_fd == null and opts.overlay and closed and !selected) return;
+        try status.update(selected, all_committed);
         if (active and opts.freeze == null and (tick or deadline == null)) {
             deadline = now + period;
         }
         const timeout: i32 = if (active and deadline != null) @intCast(@max(1, (deadline.? -| timer.read() + 999999) / 1000000)) else -1;
-        if (try wait(display, signal, timeout)) break;
+        if (try wait(display, status.signal, timeout)) break;
     }
 }
-fn attempt(opts: Options, sim: *model.Model, m: *Mesh, signal: i32) !void {
+fn attempt(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
     if (opts.size) |size| {
         var r = try gl.Renderer.init(null, opts.msaa);
         defer r.deinit();
         try r.exportPng(size, m, sim);
-    } else try live(opts, sim, m, signal);
+    } else try live(opts, sim, m, status);
 }
 fn run(opts: Options, sim: *model.Model, m: *Mesh, signal: i32, comptime start: anytype) !void {
     // Unwind all surfaces before replacing the shared EGL config/context.
     // The model and retained mesh live outside both attempts.
-    start(opts, sim, m, signal) catch |err| {
+    var status: Status = .{ .fd = opts.status_fd, .signal = signal };
+    start(opts, sim, m, &status) catch |err| {
         if (!opts.msaa) return err;
         switch (err) {
             error.NoEglConfig, error.NoCoreContext, error.Pbuffer, error.WindowSurface, error.MakeCurrent => {},
@@ -366,7 +424,7 @@ fn run(opts: Options, sim: *model.Model, m: *Mesh, signal: i32, comptime start: 
         std.log.warn("4x MSAA failed ({s}); retrying without samples", .{@errorName(err)});
         var fallback = opts;
         fallback.msaa = false;
-        try start(fallback, sim, m, signal);
+        try start(fallback, sim, m, &status);
     };
 }
 pub fn main() !u8 {
@@ -377,6 +435,17 @@ pub fn main() !u8 {
         std.debug.print("{s}", .{usage});
         return if (err == error.Help) 0 else 2;
     };
+    if (opts.status_fd) |fd| {
+        // Check before signalfd or Wayland can reuse an unopened descriptor.
+        const flags = std.os.linux.fcntl(fd, posix.F.GETFL, 0);
+        const access = flags & 3;
+        if (std.os.linux.E.init(flags) != .SUCCESS or (access != 1 and access != 2)) {
+            std.log.err("invalid or non-writable status fd: {d}", .{fd});
+            return 2;
+        }
+        posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+    }
+    defer if (opts.status_fd) |fd| posix.close(fd);
     var sim = model.Model.init(opts.seed orelse std.crypto.random.int(u64), opts.theme, opts.joints);
     var m: Mesh = .{};
     defer m.deinit(alloc);
@@ -394,6 +463,33 @@ pub fn main() !u8 {
     defer if (signal >= 0) posix.close(signal);
     try run(opts, &sim, &m, signal, attempt);
     return 0;
+}
+test "status fd accepts only nonstandard decimal descriptors in live mode" {
+    for ([_][]const u8{ "0", "1", "2", "-1", "abc", "", "3_0", "2147483648" }) |value|
+        try std.testing.expectError(error.InvalidStatusFd, Options.parse(&.{ "--status-fd", value }));
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{"--status-fd"}));
+    try std.testing.expectError(error.InvalidStatusFd, Options.parse(&.{ "--status-fd", "3", "--export-still-png", "1", "1" }));
+    try std.testing.expectError(error.InvalidStatusFd, Options.parse(&.{ "--export-still-png", "1", "1", "--status-fd", "3" }));
+    try std.testing.expectEqual(3, (try Options.parse(&.{ "--status-fd", "3" })).status_fd.?);
+    try std.testing.expectEqual(2147483647, (try Options.parse(&.{ "--status-fd", "2147483647" })).status_fd.?);
+}
+test "status waits for every first commit and repeats only after losing all targets" {
+    const pipe = try posix.pipe();
+    defer posix.close(pipe[0]);
+    defer posix.close(pipe[1]);
+    var status: Status = .{ .fd = pipe[1], .signal = -1 };
+    for (0..2) |_| {
+        try status.update(false, true);
+        try status.update(false, true);
+        try status.update(true, false);
+        try std.testing.expect(status.last == .waiting);
+        try status.update(true, true);
+        try status.update(true, false);
+        try status.update(true, true);
+    }
+    var buf: [256]u8 = undefined;
+    const n = try posix.read(pipe[0], &buf);
+    try std.testing.expectEqualStrings("WAITING_FOR_OUTPUT\nREADY\n" ** 2, buf[0..n]);
 }
 test "CLI defaults and complete invocation" {
     const defaults = try Options.parse(&.{});
@@ -488,11 +584,11 @@ test "layer closure alone disposes the output exactly once and keeps peers" {
 }
 test "MSAA context and surface failures retry once without losing the scene" {
     const Fake = struct {
-        fn start(opts: Options, sim: *model.Model, m: *Mesh, case: i32) anyerror!void {
+        fn start(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) anyerror!void {
             if (opts.msaa) {
                 sim.step();
                 _ = try m.update(std.testing.allocator, sim);
-                return switch (case) {
+                return switch (status.signal) {
                     0 => error.NoCoreContext,
                     1 => error.WindowSurface,
                     else => error.Pbuffer,

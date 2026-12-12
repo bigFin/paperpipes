@@ -23,6 +23,23 @@ the layer on the same global. Background mode waits for new outputs,
 including reconnections. An overlay exits when its last selected layer
 closes. Other displays keep their grown scene.
 
+## Managed playback
+
+Pass `--status-fd FD` with an inherited writable descriptor (decimal 3–2147483647),
+normally the write end of a pipe. This option cannot be used with
+`--export-still-png`. Read one newline-terminated ASCII event at a time:
+
+- `WAITING_FOR_OUTPUT` means no target is connected after discovery, or the
+  last target was removed or closed. In managed mode even an overlay stays
+  alive and waits for a new output.
+- `READY` means every current target has committed its first rendered frame.
+  Targets are all outputs unless `--output NAME` selects one. This reports
+  submission, not physical presentation.
+
+An already connected target starts with `READY`, without a waiting event.
+Events repeat only when the state changes. Drain the pipe while the engine
+runs; closing the reader disables reporting without stopping playback.
+
 ## Playback and stills
 
 - `--seed U64` selects a repeatable route. Without it the engine picks a random seed.
@@ -58,6 +75,8 @@ nix flake check
 nix build --no-link .#default
 # After nix build, with ImageMagick 7 and a working EGL driver:
 bash tests/stills.sh ./result/bin/runepaper-pipes
+# Requires sway, swaymsg, dbus-run-session and Python 3
+dbus-run-session -- python3 tests/status.py ./result/bin/runepaper-pipes
 ```
 
 The flake pins Zig 0.15.2 and provides Wayland, the protocol scanner, GLVND
