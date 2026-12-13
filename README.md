@@ -1,4 +1,4 @@
-# runepaper-pipes
+# paper-pipes
 
 A native Wayland wallpaper and screensaver that grows one 3D pipe at a time.
 It needs Linux, EGL, OpenGL 3.3 Core, and a compositor with `wlr-layer-shell`,
@@ -7,8 +7,8 @@ and `wp_fractional_scale_v1` when available.
 
 ```sh
 nix build .#default
-./result/bin/runepaper-pipes
-./result/bin/runepaper-pipes --screensaver --output DP-1 --theme jade --joints mixed
+./result/bin/paper-pipes
+./result/bin/paper-pipes --screensaver --output DP-1 --theme jade --joints mixed
 ```
 
 By default, every output shows the same scene on the background layer.
@@ -61,9 +61,9 @@ runs; closing the reader disables reporting without stopping playback.
   still stops at 1000 segments. Pixel rounding can differ between drivers.
 
 ```sh
-./result/bin/runepaper-pipes --seed 2 --freeze-at 1000 --theme classic \
+./result/bin/paper-pipes --seed 2 --freeze-at 1000 --theme classic \
   --export-still-png 1280 720 > pipes-classic.png
-./result/bin/runepaper-pipes --seed 2 --freeze-at 1000 --theme jade --joints mixed \
+./result/bin/paper-pipes --seed 2 --freeze-at 1000 --theme jade --joints mixed \
   --export-still-png 1280 720 > pipes-jade.png
 ```
 
@@ -74,9 +74,9 @@ nix run .#build -- test --summary all
 nix flake check
 nix build --no-link .#default
 # After nix build, with ImageMagick 7 and a working EGL driver:
-bash tests/stills.sh ./result/bin/runepaper-pipes
+bash tests/stills.sh ./result/bin/paper-pipes
 # Requires sway, swaymsg, dbus-run-session and Python 3
-dbus-run-session -- python3 tests/status.py ./result/bin/runepaper-pipes
+dbus-run-session -- python3 tests/status.py ./result/bin/paper-pipes
 ```
 
 The flake pins Zig 0.15.2 and provides Wayland, the protocol scanner, GLVND

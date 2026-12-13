@@ -1,6 +1,6 @@
 .{
-    .name = .runepaper_pipes,
-    .fingerprint = 0x472adce147dbfba7,
+    .name = .paper_pipes,
+    .fingerprint = 0x7f8c1509e4c65f88,
     .version = "0.1.0",
     .minimum_zig_version = "0.15.2",
     .dependencies = .{

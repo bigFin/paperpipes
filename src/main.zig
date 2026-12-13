@@ -12,7 +12,7 @@ const Mesh = @import("mesh.zig").Mesh;
 const alloc = std.heap.c_allocator;
 const eq = std.mem.eql;
 const usage =
-    \\runepaper-pipes [--screensaver] [--output NAME] [--frame-rate FPS]
+    \\paper-pipes [--screensaver] [--output NAME] [--frame-rate FPS]
     \\  [--seed U64] [--freeze-at N] [--joints classic|mixed] [--theme classic|jade]
     \\  [--no-msaa] [--status-fd FD | --export-still-png WIDTH HEIGHT > still.png]
     \\
@@ -214,7 +214,7 @@ const Output = struct {
         const region = try env.compositor.?.createRegion();
         defer region.destroy();
         surface.setInputRegion(region);
-        const layer = try env.shell.?.getLayerSurface(surface, o.proxy, if (overlay) .overlay else .background, "runepaper-pipes");
+        const layer = try env.shell.?.getLayerSurface(surface, o.proxy, if (overlay) .overlay else .background, "paper-pipes");
         o.layer = layer;
         layer.setListener(*Output, configure, o);
         layer.setExclusiveZone(-1);
