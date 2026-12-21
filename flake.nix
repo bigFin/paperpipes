@@ -63,7 +63,7 @@
           # libc
           zigPreferMusl = false;
           postInstall = ''
-            install -Dm644 ${./LICENSE} "$out/share/licenses/paper-pipes/LICENSE"
+            install -Dm644 ${./LICENSE} "$out/share/licenses/paperpipes/LICENSE"
           '';
         };
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
-bin=${1:-./result/bin/paper-pipes}
+bin=${1:-./result/bin/paperpipes}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for w in 640 360; do
