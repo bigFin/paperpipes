@@ -28,7 +28,7 @@ closes. Other displays keep their grown scene.
 
 Pass `--status-fd FD` with an inherited writable descriptor (decimal 3–2147483647),
 normally the write end of a pipe. This option cannot be used with
-`--export-still-png` or `--preview-live`. Read one newline-terminated ASCII event at a time:
+`--export-still-png`, `--preview-live` or `--render-frames`. Read one newline-terminated ASCII event at a time:
 
 - `WAITING_FOR_OUTPUT` means no target is connected after discovery, or the
   last target was removed or closed. In managed mode even an overlay stays
@@ -40,6 +40,27 @@ normally the write end of a pipe. This option cannot be used with
 An already connected target starts with `READY`, without a waiting event.
 Events repeat only when the state changes. Drain the pipe while the engine
 runs; closing the reader disables reporting without stopping playback.
+
+Add `--live-control` to update a running Wayland instance through stdin. Send
+newline-terminated commands (up to 4096 bytes before the newline), and read
+the replies on `--status-fd` alongside the readiness events:
+
+```text
+STYLE 1 theme=sunset camera=orbit finish=metallic speed=2.0 pipes=4 joints=teapot
+RESET 2 seed=42
+STYLE 3 speed=99
+```
+
+The replies are `OK 1`, `OK 2`, and `ERR 3 InvalidSpeed`. Sequence numbers
+are echoed as written. STYLE applies all supplied keys together or none of
+them, and keeps omitted values. It preserves the grown route and changes how
+unbuilt sections are scheduled. RESET replans with the supplied seed, or the
+current seed if omitted, and honors the configured `--freeze-at`. Neither
+command recreates the Wayland surfaces or restarts audio capture. Close stdin
+to stop the app; it drains complete commands and replies in order, allowing
+up to two seconds after a pipe hangup or socket write-half shutdown so an
+unread status pipe cannot hold it open indefinitely. An unterminated final
+line is ignored.
 
 ## Playback and stills
 
@@ -61,7 +82,8 @@ runs; closing the reader disables reporting without stopping playback.
   scene dissolves in tiles and the next scene begins. Changing the count
   changes the order of growth, not the seeded routes.
 - `--joints classic` uses toroidal turns. `mixed` substitutes balls and occasional
-  procedural teapots. `--theme` changes colors and finishes without changing
+  legacy teapots. `teapot` keeps the varied elbows and balls and replaces about
+  14% of the remaining elbows with the Utah Teapot. `--theme` changes colors and finishes without changing
   the walk:
   - `classic` (default): Windows 95 colors and the original lighting.
   - `jade`: Osaka Jade colors and the original lighting.
@@ -137,6 +159,34 @@ wallpaper mode, but rejects real audio capture and
 `--status-fd`, `--output`, `--screensaver`, `--export-still-png`, `--freeze-at`,
 and `--frame-rate`. Use `--fps` to set the preview frame rate.
 
+## Offline WAV-synced rendering
+
+`--render-frames WxH` renders without opening Wayland or PipeWire and runs
+as fast as the renderer and stdout consumer allow. It defaults to 30 FPS
+(`--fps 1..240`), seed `0`, and five seconds without audio. With `--audio-wav`,
+the default duration is the WAV's length. The WAV must be a regular RIFF/WAVE
+file with PCM16 or float32 samples, mono or stereo. `--duration SECONDS`
+overrides the length (audio is cut or padded with silence); frame counts
+round up to cover the chosen duration. Every frame uses the peak envelope
+from its sample interval, so short kicks are not missed between frames.
+
+The stream starts with `paperpipes-render/1 <W> <H> <FPS> <TOTAL_FRAMES> rgba8\n`
+followed by tightly packed, top-to-bottom RGBA8 frames. Use `--raw-rgba` to
+omit the header, for example when feeding FFmpeg. PaperPipes writes only the
+video; FFmpeg reads and muxes the audio separately:
+
+```sh
+./result/bin/paperpipes --render-frames 320x180 --fps 30 --audio-wav kick.wav \
+  --theme everforest --joints teapot --camera orbit --raw-rgba |
+  ffmpeg -f rawvideo -pixel_format rgba -video_size 320x180 -framerate 30 -i - \
+    -i kick.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest pipes.mp4
+```
+
+Offline render accepts the scene style, speed, pipe count, and MSAA options,
+and can use `--test-beat` instead of a WAV. It rejects Wayland capture and
+controls, `--freeze-at`, `--frame-rate`, PNG export, and live preview. Closing
+the consumer or sending SIGPIPE stops the export successfully.
+
 ## Development
 
 ```sh
@@ -150,10 +200,13 @@ python3 tests/preview.py ./result/bin/paperpipes
 dbus-run-session -- python3 tests/status.py ./result/bin/paperpipes
 # Additionally requires PipeWire tools, WirePlumber, strace and grim
 dbus-run-session -- python3 tests/verify-pipewire.py ./result/bin/paperpipes
+# Offline WAV/FFmpeg and Utah mesh smoke test (requires ffmpeg, ffprobe, magick, strace)
+python3 tests/render-frames.py ./result/bin/paperpipes
 ```
 
 Pass a second PaperPipes binary to `tests/preview.py` to compare the default,
-classic and jade PNG bytes with a baseline built using the same graphics stack.
+classic, jade and mixed PNG and preview bytes with a baseline built using the
+same graphics stack.
 
 The flake pins Zig 0.15.2 and provides Wayland, the protocol scanner, GLVND
 and libpng. After fetching the inputs and dependencies, use `nix build

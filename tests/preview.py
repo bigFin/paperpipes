@@ -91,7 +91,8 @@ def test_still_matrix():
 
 def test_baseline(baseline):
     for name, theme in (("default", ()), ("classic", ("--theme", "classic")),
-                        ("jade", ("--theme", "jade", "--joints", "mixed"))):
+                        ("jade", ("--theme", "jade")), ("mixed", ("--joints", "mixed")),
+                        ("jade mixed", ("--theme", "jade", "--joints", "mixed"))):
         for mode, args in (("4x MSAA", ("--export-still-png", "640", "360")),
                            ("no MSAA", ("--no-msaa", "--freeze-at", "839", "--export-still-png", "271", "401"))):
             flags = ("--seed", "2", *theme, *args)
@@ -101,6 +102,11 @@ def test_baseline(baseline):
             assert explicit == original, (name, mode, "explicit defaults")
             print(f"baseline {name:7} {mode}: {len(original):6d} identical PNG bytes; "
                   f"SHA-256 {hashlib.sha256(original).hexdigest()}")
+        stream = ("--seed", "2", *theme, "--preview-live", "--frames", "6")
+        candidate, original = run(*stream), run(*stream, binary=baseline)
+        assert candidate == original and len(frames(candidate, 384, 216, 6)) == 6
+        print(f"baseline {name:7} preview: {len(candidate)} identical bytes across 6 frames; "
+              f"SHA-256 {hashlib.sha256(candidate).hexdigest()}")
 
 
 def frames(data, width, height, count):

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
 const posix = std.posix;
+// Zig 0.15.2 exposes the shared Linux RDHUP flag for epoll, but not poll.
+const poll_rdhup: i16 = if (@hasDecl(posix.POLL, "RDHUP")) posix.POLL.RDHUP else std.os.linux.EPOLL.RDHUP;
 const wayland = @import("wayland").client;
 const wl = wayland.wl;
 const zwlr = wayland.zwlr;
@@ -9,14 +11,17 @@ const wp = wayland.wp;
 const gl = @import("renderer.zig");
 const model = @import("model.zig");
 const audio = @import("audio.zig");
+const Wav = @import("wav.zig").Wav;
+const control = @import("control.zig");
 const Mesh = @import("mesh.zig").Mesh;
 const alloc = std.heap.c_allocator;
 const eq = std.mem.eql;
 const usage =
-    \\paperpipes [--screensaver] [--output NAME] [--frame-rate FPS] [--status-fd FD]
+    \\paperpipes [--screensaver] [--output NAME] [--frame-rate FPS] [--status-fd FD [--live-control]]
     \\paperpipes --export-still-png WIDTH HEIGHT > still.png
     \\paperpipes --preview-live [--width PX] [--height PX] [--fps 1..60] [--frames N]
-    \\  [--seed U64] [--joints classic|mixed] [--theme classic|jade|everforest|cyber|copper|mono|nord|sunset]
+    \\paperpipes --render-frames WxH [--fps 1..240] [--audio-wav PATH] [--duration SECONDS] [--raw-rgba]
+    \\  [--seed U64] [--joints classic|mixed|teapot] [--theme classic|jade|everforest|cyber|copper|mono|nord|sunset]
     \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic]
     \\  [--speed 0.25..4.0] [--pipe-count 1..8] [--no-msaa]
     \\  [--freeze-at N] (wallpaper or still only)
@@ -29,6 +34,27 @@ const PreviewOptions = struct {
     fps: u32 = 24,
     frames: ?u32 = null,
 };
+const RenderOptions = struct {
+    size: gl.Size,
+    fps: u32,
+    wav: ?[]const u8,
+    duration: ?f64,
+    raw: bool,
+
+    fn units(duration: f64, rate: u32) f64 {
+        const product = duration * @as(f64, @floatFromInt(rate));
+        // Do not emit an extra frame or sample because a decimal value
+        // such as 0.14 * 50 rounded a single representable step above 7.
+        if (!std.math.isFinite(product) or duration <= 0) return product;
+        return @max(1, @ceil(std.math.nextAfter(f64, product, 0)));
+    }
+
+    fn frameCount(duration: f64, fps: u32) !u32 {
+        const frames = units(duration, fps);
+        if (!std.math.isFinite(frames) or frames < 1 or frames > std.math.maxInt(u32)) return error.InvalidDuration;
+        return @intFromFloat(frames);
+    }
+};
 const AudioMode = union(enum) { silent, capture: audio.Source, test_beat };
 fn positive(comptime T: type, value: []const u8, max: T, comptime err: anyerror) !T {
     const n = std.fmt.parseInt(T, value, 10) catch return err;
@@ -39,6 +65,7 @@ const Options = struct {
     overlay: bool = false,
     output: ?[]const u8 = null,
     status_fd: ?i32 = null,
+    live_control: bool = false,
     fps: u32 = default_fps,
     seed: ?u64 = null,
     freeze: ?usize = null,
@@ -49,6 +76,7 @@ const Options = struct {
     audio_mode: AudioMode = .silent,
     size: ?gl.Size = null,
     preview: ?PreviewOptions = null,
+    render: ?RenderOptions = null,
     speed: f64 = 1.0,
     pipe_count: u4 = model.default_pipe_count,
     msaa: bool = true,
@@ -58,6 +86,12 @@ const Options = struct {
         var preview: PreviewOptions = .{};
         var preview_live = false;
         var preview_fields = false;
+        var render_size: ?gl.Size = null;
+        var stream_fps: ?u32 = null;
+        var fps_requires_render = false;
+        var wav: ?[]const u8 = null;
+        var duration: ?f64 = null;
+        var raw = false;
         var frame_rate_set = false;
         var capture = false;
         var test_beat = false;
@@ -75,6 +109,14 @@ const Options = struct {
             }
             if (eq(u8, key, "--preview-live")) {
                 preview_live = true;
+                continue;
+            }
+            if (eq(u8, key, "--live-control")) {
+                o.live_control = true;
+                continue;
+            }
+            if (eq(u8, key, "--raw-rgba")) {
+                raw = true;
                 continue;
             }
             if (eq(u8, key, "--audio")) {
@@ -116,8 +158,7 @@ const Options = struct {
             } else if (eq(u8, key, "--audio-source")) {
                 audio_source = std.meta.stringToEnum(audio.Source, value) orelse return error.InvalidAudioSource;
             } else if (eq(u8, key, "--speed")) {
-                o.speed = std.fmt.parseFloat(f64, value) catch return error.InvalidSpeed;
-                if (!std.math.isFinite(o.speed) or o.speed < 0.25 or o.speed > 4.0) return error.InvalidSpeed;
+                o.speed = try model.parseSpeed(value);
             } else if (eq(u8, key, "--pipe-count")) {
                 o.pipe_count = try positive(u4, value, model.max_pipe_count, error.InvalidPipeCount);
             } else if (eq(u8, key, "--width")) {
@@ -127,8 +168,20 @@ const Options = struct {
                 preview.size.h = try positive(i32, value, gl.max_capture_axis, error.InvalidSize);
                 preview_fields = true;
             } else if (eq(u8, key, "--fps")) {
-                preview.fps = try positive(u32, value, 60, error.InvalidFps);
-                preview_fields = true;
+                stream_fps = try positive(u32, value, 240, error.InvalidFps);
+                fps_requires_render = fps_requires_render or stream_fps.? > 60;
+            } else if (eq(u8, key, "--render-frames")) {
+                const split = std.mem.indexOfScalar(u8, value, 'x') orelse return error.InvalidSize;
+                render_size = .{
+                    .w = try positive(i32, value[0..split], gl.max_capture_axis, error.InvalidSize),
+                    .h = try positive(i32, value[split + 1 ..], gl.max_capture_axis, error.InvalidSize),
+                };
+            } else if (eq(u8, key, "--audio-wav")) {
+                if (value.len == 0 or std.mem.startsWith(u8, value, "--")) return error.InvalidWavPath;
+                wav = value;
+            } else if (eq(u8, key, "--duration")) {
+                duration = std.fmt.parseFloat(f64, value) catch return error.InvalidDuration;
+                if (!std.math.isFinite(duration.?) or duration.? <= 0) return error.InvalidDuration;
             } else if (eq(u8, key, "--frames")) {
                 preview.frames = try positive(u32, value, std.math.maxInt(u32), error.InvalidFrames);
                 preview_fields = true;
@@ -140,10 +193,21 @@ const Options = struct {
                 o.size = .{ .w = w, .h = h };
             } else return error.UnknownOption;
         }
+        if (o.live_control and (o.status_fd == null or o.size != null or preview_live or render_size != null)) return error.ConflictingLiveControlOptions;
+        if (render_size) |size| {
+            if (capture or o.status_fd != null or o.output != null or o.overlay or o.size != null or preview_live or o.freeze != null or frame_rate_set or preview_fields or (wav != null and test_beat)) return error.ConflictingRenderOptions;
+            const fps = stream_fps orelse default_fps;
+            if (duration) |d| _ = try RenderOptions.frameCount(d, fps);
+            o.render = .{ .size = size, .fps = fps, .wav = wav, .duration = duration, .raw = raw };
+        } else {
+            if (fps_requires_render) return error.InvalidFps;
+            if (wav != null or duration != null or raw) return error.RenderOptionsRequireRenderFrames;
+        }
         if (preview_live) {
+            if (stream_fps) |fps| preview.fps = fps;
             if (frame_rate_set or o.status_fd != null or o.output != null or o.overlay or o.size != null or o.freeze != null) return error.ConflictingPreviewOptions;
             o.preview = preview;
-        } else if (preview_fields) return error.PreviewOptionsRequirePreviewLive;
+        } else if (preview_fields or (stream_fps != null and o.render == null)) return error.PreviewOptionsRequirePreviewLive;
         if (o.status_fd != null and o.size != null) return error.InvalidStatusFd;
         if (capture and test_beat) return error.ConflictingAudioOptions;
         if (audio_source != null and !capture) return error.AudioSourceRequiresAudio;
@@ -158,6 +222,7 @@ const Status = struct {
     fd: ?i32,
     signal: i32,
     input: ?*audio.Input = null,
+    controls: ?*control.Session = null,
     last: ?Event = null,
 
     fn update(s: *Status, selected: bool, all_committed: bool) !void {
@@ -166,6 +231,13 @@ const Status = struct {
         const next: Event = if (selected) .ready else .waiting;
         if (s.last == next) return;
         var line: []const u8 = if (selected) "READY\n" else "WAITING_FOR_OUTPUT\n";
+        if (s.controls) |session| {
+            if (!session.pending()) {
+                session.queue(line);
+                s.last = next;
+            }
+            return;
+        }
         // Keep shutdown responsive even when the supervisor's pipe is full.
         while (line.len != 0) {
             var fds = [_]posix.pollfd{
@@ -194,7 +266,7 @@ const Status = struct {
         return if (s.input) |input| input.pollfds() else @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     }
 
-    fn poll(s: *Status, fds: *[4]posix.pollfd, timeout: i32) !void {
+    fn poll(s: *Status, fds: []posix.pollfd, timeout: i32) !void {
         _ = try posix.poll(fds, if (s.input) |input| input.limitWait(timeout) else timeout);
         if (fds[1].revents != 0) return;
         if (s.input) |input| input.service(fds[2].revents, fds[3].revents);
@@ -417,27 +489,45 @@ const Registry = struct {
         if (env.compositor) |comp| comp.destroy();
     }
 };
-fn wait(display: *wl.Display, status: *Status, timeout: i32) !bool {
-    if (!display.prepareRead()) return false;
+const Wake = struct { stop: bool = false, control_events: i16 = 0 };
+fn wait(display: *wl.Display, status: *Status, timeout: i32) !Wake {
+    if (!display.prepareRead()) return .{};
     var prepared = true;
     defer if (prepared) display.cancelRead();
     var fds = [_]posix.pollfd{
         .{ .fd = display.getFd(), .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = status.signal, .events = posix.POLL.IN, .revents = 0 },
-    } ++ status.audioFds();
+    } ++ status.audioFds() ++ [_]posix.pollfd{
+        .{ .fd = -1, .events = 0, .revents = 0 },
+        .{ .fd = -1, .events = posix.POLL.OUT, .revents = 0 },
+    };
+    if (status.controls) |session| {
+        const pending = session.pending();
+        if (!session.eof and (!pending or session.drain_until == null)) {
+            // Poll for a peer's write-half shutdown even when backpressure
+            // stops us reading. A socket can report RDHUP without HUP.
+            fds[4].fd = posix.STDIN_FILENO;
+            fds[4].events = poll_rdhup;
+            if (!pending or !session.buffered()) fds[4].events |= posix.POLL.IN;
+        }
+        if (pending) fds[5].fd = status.fd.?;
+    }
     switch (display.flush()) {
         .SUCCESS => {},
         .AGAIN => fds[0].events |= posix.POLL.OUT,
         else => return error.Flush,
     }
     try status.poll(&fds, timeout);
-    if (fds[1].revents != 0) return true;
+    if (fds[1].revents != 0) return .{ .stop = true };
     if (fds[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0) return error.Disconnected;
     if (fds[0].revents & posix.POLL.IN != 0) {
         prepared = false;
         if (display.readEvents() != .SUCCESS) return error.Dispatch;
     }
-    return false;
+    if (fds[5].revents & posix.POLL.NVAL != 0) return error.InvalidStatusFd;
+    if (fds[5].revents != 0) try status.controls.?.flush(&status.fd);
+    if (fds[4].revents & (posix.POLL.NVAL | posix.POLL.ERR) != 0) return error.InvalidControlInput;
+    return .{ .control_events = fds[4].revents };
 }
 fn updateReaction(current: *model.Reaction, generation: *u64, next: model.Reaction) void {
     if (current.energy == next.energy and current.kick == next.kick) return;
@@ -494,7 +584,7 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
                     beat_seconds += seconds;
                     updateReaction(&sim.reaction, &reaction_gen, audio.testBeat(beat_seconds));
                 }
-                if (growing) sim.advance(1, seconds, opts.speed);
+                if (growing) sim.advance(1, seconds, if (status.controls) |session| session.speed else opts.speed);
             }
             active = true;
             if ((o.dirty or tick) and o.needsFrame(growing, reaction_gen)) {
@@ -514,8 +604,26 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
         // Audio polls update the envelope, not this deadline. Keep it even
         // while idle so new PCM or a late frame callback cannot bypass the cap.
         if (drew or (active and tick and animated)) deadline = timer.read() + period;
-        const timeout: i32 = if (wants_frame) @intCast(@max(1, (deadline -| timer.read() + 999999) / 1000000)) else -1;
-        if (try wait(display, status, timeout)) break;
+        var timeout: i32 = if (wants_frame) @intCast(@max(1, (deadline -| timer.read() + 999999) / 1000000)) else -1;
+        if (status.controls) |session| {
+            if (session.eof and !session.pending()) break;
+            if (session.drain_until) |until| {
+                const left = until -| timer.read();
+                if (left == 0) break;
+                const ms: i32 = @intCast((left + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+                timeout = if (timeout < 0) ms else @min(timeout, ms);
+            }
+            if (!session.pending() and !session.eof and (session.buffered() or session.drain_until != null)) timeout = 0;
+        }
+        const wake = try wait(display, status, timeout);
+        if (wake.stop) break;
+        if (status.controls) |session| {
+            const time = timer.read();
+            if (wake.control_events & (poll_rdhup | posix.POLL.HUP) != 0) session.hangup(time);
+            if ((!session.pending() and (session.buffered() or session.drain_until != null)) or wake.control_events & posix.POLL.IN != 0) {
+                if (try session.receive(status.fd, sim, opts.freeze, time)) reaction_gen +%= 1;
+            }
+        }
     }
 }
 
@@ -540,6 +648,18 @@ const PreviewOutput = struct {
     const fd = posix.STDOUT_FILENO;
     signal: i32,
     timer: std.time.Timer,
+    flags: usize,
+
+    fn init(signal: i32) !PreviewOutput {
+        const flags = std.os.linux.fcntl(fd, posix.F.GETFL, 0);
+        if (std.os.linux.E.init(flags) != .SUCCESS or flags & 3 == 0) return error.InvalidStdout;
+        const timer = try std.time.Timer.start();
+        try setNonblocking(fd, flags);
+        return .{ .signal = signal, .timer = timer, .flags = flags };
+    }
+    fn deinit(out: PreviewOutput) void {
+        _ = posix.fcntl(fd, posix.F.SETFL, out.flags) catch {};
+    }
 
     fn waitFor(out: *PreviewOutput, events: i16, deadline: ?u64) !bool {
         var fds = [_]posix.pollfd{
@@ -579,13 +699,8 @@ const PreviewOutput = struct {
 };
 
 fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool, sim: *model.Model, m: *Mesh, signal: i32) !void {
-    const fd = PreviewOutput.fd;
-    const flags = std.os.linux.fcntl(fd, posix.F.GETFL, 0);
-    if (std.os.linux.E.init(flags) != .SUCCESS or flags & 3 == 0) return error.InvalidStdout;
-    const nonblock: posix.O = .{ .NONBLOCK = true };
-    _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, @bitCast(nonblock)));
-    defer _ = posix.fcntl(fd, posix.F.SETFL, flags) catch {};
-    var out: PreviewOutput = .{ .signal = signal, .timer = try std.time.Timer.start() };
+    var out = try PreviewOutput.init(signal);
+    defer out.deinit();
     if (!try out.waitFor(0, 0)) return;
 
     var r = try gl.Renderer.init(null, msaa);
@@ -615,8 +730,60 @@ fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool,
     }
 }
 
+fn setNonblocking(fd: i32, flags: usize) !void {
+    _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+}
+
+fn renderFrames(render: RenderOptions, opts: Options, sim: *model.Model, m: *Mesh, signal: i32) !void {
+    var out = try PreviewOutput.init(signal);
+    defer out.deinit();
+    if (!try out.waitFor(0, 0)) return;
+    const wav = if (render.wav) |path| blk: {
+        var file = try Wav.open(path);
+        if (render.duration) |duration| {
+            const limit: u64 = @intFromFloat(RenderOptions.units(duration, file.sampleRate()));
+            file.samples = @min(file.samples, limit);
+        }
+        break :blk file;
+    } else null;
+    defer if (wav) |file| file.close();
+    const total = if (render.duration) |d| try RenderOptions.frameCount(d, render.fps) else if (wav) |file| file.videoFrameCount(render.fps) else 5 * render.fps;
+    var meter: audio.Offline = if (wav) |file| .init(file.sampleRate()) else undefined;
+    var r = try gl.Renderer.init(null, opts.msaa);
+    defer r.deinit();
+    var capture = try gl.Capture.init(&r, render.size);
+    defer capture.deinit();
+    const fps: f64 = @floatFromInt(render.fps);
+    var steps: u64 = 0;
+    for (0..total) |frame| {
+        if (!try out.waitFor(0, 0)) return;
+        const seconds = @as(f64, @floatFromInt(frame)) / fps;
+        if (wav) |file| {
+            sim.reaction = try meter.frame(file, frame, render.fps);
+        } else if (opts.audio_mode == .test_beat) {
+            sim.reaction = audio.testBeat(seconds);
+        }
+        if (frame != 0) {
+            sim.advanceCamera(1 / fps, opts.speed);
+            // Derive the number of growth steps from the absolute frame
+            // timestamp, rather than accumulating floating-point ticks.
+            const next: u64 = @intFromFloat(@as(f64, @floatFromInt(@as(u64, frame) * default_fps)) * opts.speed / fps);
+            while (steps < next) : (steps += 1) sim.step();
+        }
+        const pixels = try capture.read(m, sim);
+        if (frame == 0 and !render.raw) {
+            var buf: [96]u8 = undefined;
+            const header = try std.fmt.bufPrint(&buf, "paperpipes-render/1 {d} {d} {d} {d} rgba8\n", .{ render.size.w, render.size.h, render.fps, total });
+            if (!try out.write(header)) return;
+        }
+        if (!try out.write(pixels)) return;
+    }
+}
+
 fn attempt(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
-    if (opts.preview) |preview| {
+    if (opts.render) |render| {
+        try renderFrames(render, opts, sim, m, status.signal);
+    } else if (opts.preview) |preview| {
         try previewLive(preview, opts.msaa, opts.speed, opts.audio_mode == .test_beat, sim, m, status.signal);
     } else if (opts.size) |size| {
         var r = try gl.Renderer.init(null, opts.msaa);
@@ -630,6 +797,8 @@ fn run(opts: Options, sim: *model.Model, m: *Mesh, signal: i32, input: ?*audio.I
     // Unwind all surfaces before replacing the shared EGL config/context.
     // The model and retained mesh live outside both attempts.
     var status: Status = .{ .fd = opts.status_fd, .signal = signal, .input = input };
+    var session: control.Session = .{ .speed = opts.speed };
+    if (opts.live_control) status.controls = &session;
     start(opts, sim, m, &status) catch |err| {
         if (!opts.msaa) return err;
         switch (err) {
@@ -663,18 +832,31 @@ pub fn main() !u8 {
         posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
     }
     defer if (opts.status_fd) |fd| posix.close(fd);
+    const control_flags = if (opts.live_control) blk: {
+        const input_flags = std.os.linux.fcntl(posix.STDIN_FILENO, posix.F.GETFL, 0);
+        if (std.os.linux.E.init(input_flags) != .SUCCESS or input_flags & 3 == 1) return error.InvalidControlInput;
+        const status_flags = try posix.fcntl(opts.status_fd.?, posix.F.GETFL, 0);
+        try setNonblocking(posix.STDIN_FILENO, input_flags);
+        errdefer _ = posix.fcntl(posix.STDIN_FILENO, posix.F.SETFL, input_flags) catch {};
+        try setNonblocking(opts.status_fd.?, status_flags);
+        break :blk [2]usize{ input_flags, status_flags };
+    } else null;
+    defer if (control_flags) |flags| {
+        _ = posix.fcntl(posix.STDIN_FILENO, posix.F.SETFL, flags[0]) catch {};
+        _ = posix.fcntl(opts.status_fd.?, posix.F.SETFL, flags[1]) catch {};
+    };
     var signal: i32 = -1;
     if (opts.size == null) {
         var mask = posix.sigemptyset();
         posix.sigaddset(&mask, posix.SIG.TERM);
         posix.sigaddset(&mask, posix.SIG.INT);
-        if (opts.preview != null) posix.sigaddset(&mask, posix.SIG.PIPE);
+        if (opts.preview != null or opts.render != null) posix.sigaddset(&mask, posix.SIG.PIPE);
         posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
-        if (opts.preview != null) posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        if (opts.preview != null or opts.render != null) posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
         signal = try posix.signalfd(-1, &mask, std.os.linux.SFD.CLOEXEC);
     }
     defer if (signal >= 0) posix.close(signal);
-    var sim = model.Model.init(opts.seed orelse std.crypto.random.int(u64), opts.theme, opts.joints, opts.pipe_count);
+    var sim = model.Model.init(opts.seed orelse if (opts.render != null) 0 else std.crypto.random.int(u64), opts.theme, opts.joints, opts.pipe_count);
     sim.camera = opts.camera;
     sim.finish = opts.finish;
     if (sim.camera == .orbit) sim.phase = 0.52;
@@ -924,4 +1106,54 @@ test "preview live rejects explicit Wayland frame rate even when it equals the d
     }
     try std.testing.expectEqual(@as(u32, 30), (try Options.parse(&.{ "--frame-rate", "30" })).fps);
     try std.testing.expectEqual(@as(u32, 60), (try Options.parse(&.{ "--preview-live", "--fps", "60" })).preview.?.fps);
+}
+
+test "live control requires a status descriptor and live Wayland" {
+    const opts = try Options.parse(&.{ "--status-fd", "3", "--live-control", "--audio", "--output", "DP-2", "--joints", "teapot" });
+    try std.testing.expect(opts.live_control and opts.status_fd == 3 and opts.audio_mode == .capture and opts.joints == .teapot);
+    for ([_][]const []const u8{
+        &.{"--live-control"},
+        &.{ "--live-control", "--status-fd", "3", "--export-still-png", "300", "200" },
+        &.{ "--preview-live", "--status-fd", "3", "--live-control" },
+        &.{ "--render-frames", "300x200", "--status-fd", "3", "--live-control" },
+    }) |args| try std.testing.expectError(error.ConflictingLiveControlOptions, Options.parse(args));
+}
+
+test "offline render validates dimensions, duration, frame rate and audio flags" {
+    const opts = try Options.parse(&.{ "--fps", "240", "--audio-wav", "test.wav", "--duration", "0.01", "--raw-rgba", "--render-frames", "320x180" });
+    const render = opts.render.?;
+    try std.testing.expect(render.size.w == 320 and render.size.h == 180 and render.fps == 240 and render.duration == 0.01 and render.raw);
+    try std.testing.expectEqual(3, try RenderOptions.frameCount(render.duration.?, render.fps));
+    try std.testing.expectEqual(7, try RenderOptions.frameCount(0.14, 50));
+    try std.testing.expectEqual(8, try RenderOptions.frameCount(0.14001, 50));
+    try std.testing.expectEqualStrings("test.wav", render.wav.?);
+    const defaults = (try Options.parse(&.{ "--render-frames", "1x16383" })).render.?;
+    try std.testing.expect(defaults.fps == 30 and defaults.duration == null and defaults.wav == null and !defaults.raw);
+    for ([_][]const u8{ "0x180", "320x0", "16384x1", "5X9", "5x9x2", "480", "x22", "8x" }) |size|
+        try std.testing.expectError(error.InvalidSize, Options.parse(&.{ "--render-frames", size }));
+    for ([_][]const u8{ "0", "241", "30.5" }) |fps|
+        try std.testing.expectError(error.InvalidFps, Options.parse(&.{ "--render-frames", "1x1", "--fps", fps }));
+    for ([_][]const u8{ "0", "-1", "nan", "inf", "1e25" }) |seconds|
+        try std.testing.expectError(error.InvalidDuration, Options.parse(&.{ "--render-frames", "1x1", "--duration", seconds }));
+    for ([_][]const []const u8{ &.{"--raw-rgba"}, &.{ "--duration", "1" }, &.{ "--audio-wav", "test.wav" } }) |args|
+        try std.testing.expectError(error.RenderOptionsRequireRenderFrames, Options.parse(args));
+    try std.testing.expectError(error.InvalidWavPath, Options.parse(&.{ "--render-frames", "1x1", "--audio-wav", "" }));
+}
+
+test "offline render rejects live, PNG and preview options in either argument order" {
+    const mode = [_][]const u8{ "--render-frames", "1x1" };
+    for ([_][]const []const u8{
+        &.{"--audio"},                        &.{ "--status-fd", "3" },                       &.{ "--output", "DP-1" }, &.{"--screensaver"},
+        &.{ "--export-still-png", "1", "1" }, &.{"--preview-live"},                           &.{ "--freeze-at", "1" }, &.{ "--frame-rate", "30" },
+        &.{ "--frames", "1" },                &.{ "--test-beat", "--audio-wav", "test.wav" },
+    }) |other| {
+        var args: [5][]const u8 = undefined;
+        for ([_]bool{ false, true }) |other_first| {
+            const first: []const []const u8 = if (other_first) other else &mode;
+            const second: []const []const u8 = if (other_first) &mode else other;
+            @memcpy(args[0..first.len], first);
+            @memcpy(args[first.len..][0..second.len], second);
+            try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(args[0 .. first.len + second.len]));
+        }
+    }
 }

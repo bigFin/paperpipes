@@ -30,7 +30,7 @@ pub const Renderer = struct {
     energy: i32 = -1,
     kick: i32 = -1,
     buffers: [2]u32 = undefined,
-    scene: ?u64 = null,
+    geometry_revision: ?u64 = null,
 
     pub fn init(native: ?*anyopaque, msaa: bool) !Renderer {
         const platform: u32 = if (native == null) c.EGL_PLATFORM_SURFACELESS_MESA else c.EGL_PLATFORM_WAYLAND_KHR;
@@ -131,12 +131,12 @@ pub const Renderer = struct {
     fn drawCurrent(r: *Renderer, size: Size, m: *Mesh, sim: *const Model) !void {
         if (r.program == 0) try r.setup();
         const dirty = try m.update(std.heap.c_allocator, sim);
-        if (r.scene != sim.scene) {
+        if (r.geometry_revision != sim.geometry_revision) {
             for (targets, Mesh.capacity(sim), m.bytes()) |target, cap, b| {
                 c.glBufferData(target, @intCast(cap), null, c.GL_DYNAMIC_DRAW);
                 c.glBufferSubData(target, 0, @intCast(b.len), b.ptr);
             }
-            r.scene = sim.scene;
+            r.geometry_revision = sim.geometry_revision;
         } else {
             for (targets, dirty) |target, d| {
                 if (d.data.len != 0) c.glBufferSubData(target, @intCast(d.offset), @intCast(d.data.len), d.data.ptr);

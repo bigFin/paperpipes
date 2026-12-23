@@ -35,7 +35,7 @@ pub const Theme = enum {
         };
     }
 };
-pub const Joints = enum { classic, mixed };
+pub const Joints = enum { classic, mixed, teapot };
 pub const Camera = enum { static, orbit, drift };
 pub const Finish = enum(i32) { glossy = 0, matte = 1, metallic = 2 };
 pub const Reaction = struct { energy: f32 = 0, kick: f32 = 0 };
@@ -76,6 +76,11 @@ const sunset = [_]Material{
 };
 pub const default_pipe_count = 1;
 pub const max_pipe_count = 8;
+pub fn parseSpeed(value: []const u8) !f64 {
+    const speed = std.fmt.parseFloat(f64, value) catch return error.InvalidSpeed;
+    if (!std.math.isFinite(speed) or speed < 0.25 or speed > 4.0) return error.InvalidSpeed;
+    return speed;
+}
 const max_segments = 200;
 const Cell = @Vector(3, i16);
 const directions = [_]Cell{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 } };
@@ -108,7 +113,7 @@ const Stream = struct {
     }
 };
 pub const Event = struct {
-    kind: enum { start, tube, elbow, ball, pot, end },
+    kind: enum { start, tube, elbow, ball, pot, end, teapot },
     corner: Vec,
     material: Material,
     dir: Vec = @splat(0),
@@ -126,6 +131,7 @@ pub const Model = struct {
     cursor: usize = 1,
     clear: u8 = 0,
     scene: u64 = 0,
+    geometry_revision: u64 = 0,
     progress: f64 = 0,
     camera: Camera = .static,
     finish: Finish = .glossy,
@@ -141,6 +147,53 @@ pub const Model = struct {
 
     pub fn fitting(m: *const Model) ?Material {
         return m.theme.fitting();
+    }
+
+    pub fn restyle(m: *Model, theme: Theme, joints: Joints, pipes: u4) void {
+        if (m.theme == theme and m.joints == joints and m.pipe_count == pipes) return;
+        const visible = m.cursor;
+        var grown = std.StaticBitSet(count).initEmpty();
+        for (m.events[0..visible]) |e| grown.set(eventIndex(e));
+        const clear = m.clear;
+        m.theme = theme;
+        m.joints = joints;
+        m.pipe_count = pipes;
+        m.plan();
+        {
+            // Keep every grown cell on screen. Apply the new batch order to
+            // the remaining cells, preserving their rounds and dependencies.
+            var remaining: [count]Event = undefined;
+            var shown: usize = 0;
+            var waiting: usize = 0;
+            var round_start = true;
+            for (m.events[0..m.len]) |e| {
+                round_start = round_start or e.round_start;
+                if (grown.isSet(eventIndex(e))) {
+                    m.events[shown] = e;
+                    shown += 1;
+                } else {
+                    remaining[waiting] = e;
+                    remaining[waiting].round_start = round_start;
+                    round_start = false;
+                    waiting += 1;
+                }
+            }
+            std.debug.assert(shown == visible);
+            @memcpy(m.events[shown..m.len], remaining[0..waiting]);
+        }
+        m.cursor = visible;
+        m.clear = clear;
+    }
+
+    fn eventIndex(e: Event) usize {
+        return index(@intFromFloat(e.corner / @as(Vec, @splat(7)))).?;
+    }
+
+    pub fn reset(m: *Model, seed: u64) void {
+        m.seed = seed;
+        m.scene = 0;
+        m.progress = 0;
+        m.plan();
     }
 
     // Routes are planned in the original order, then grown a round at a time.
@@ -164,9 +217,11 @@ pub const Model = struct {
         }
     }
     fn plan(m: *Model) void {
+        m.geometry_revision +%= 1;
         var walk = Stream.init(m.seed, m.scene, "walk");
         var ink = Stream.init(m.seed, m.scene, "ink");
         var joint = Stream.init(m.seed, m.scene, "joint");
+        var teapots = Stream.init(m.seed, m.scene, "teapot");
         var budget = Stream.init(m.seed, m.scene, "budget");
         const palette = m.theme.palette();
         var colors: [6]Material = undefined;
@@ -225,8 +280,8 @@ pub const Model = struct {
                     e.trimmed = m.events[m.len - 1].kind == .elbow;
                     e.kind = if (next == null) .end else if (next == prior) .tube else turn: {
                         e.next = @floatFromInt(directions[next.?]);
-                        const r = if (m.joints == .mixed) joint.pick(100) else 100;
-                        break :turn if (r == 0) .pot else if (r < 25) .ball else .elbow;
+                        const r = if (m.joints != .classic) joint.pick(100) else 100;
+                        break :turn if (r == 0 and m.joints == .mixed) .pot else if (r < 25) .ball else if (m.joints == .teapot and teapots.pick(100) < 14) .teapot else .elbow;
                     };
                 }
                 m.events[m.len] = e;
@@ -458,4 +513,53 @@ test "static keeps its pose, orbit wraps, and drift breathes without moving the 
         const yaw, const pitch = sim.cameraAngles();
         try std.testing.expect(@abs(yaw) <= 0.44 and pitch >= 0.05 and pitch <= 0.23);
     }
+}
+
+test "seeded Utah teapots replace only a small fraction of mixed elbows" {
+    var elbows: usize = 0;
+    var teapots: usize = 0;
+    for ([_]u64{ 2, 7, 42, 203 }) |seed| {
+        const mixed = Model.init(seed, .classic, .mixed, 1);
+        const styled = Model.init(seed, .classic, .teapot, 1);
+        const replay = Model.init(seed, .classic, .teapot, 1);
+        for (mixed.events[0..mixed.len], styled.events[0..styled.len], replay.events[0..replay.len]) |a, b, c| {
+            try std.testing.expectEqualDeep(b, c);
+            try std.testing.expectEqual(a.corner, b.corner);
+            if (a.kind == .elbow) elbows += 1;
+            if (b.kind == .teapot) {
+                try std.testing.expectEqual(.elbow, a.kind);
+                teapots += 1;
+            } else if (a.kind != .pot) try std.testing.expectEqual(a.kind, b.kind);
+        }
+    }
+    try std.testing.expect(teapots * 100 >= elbows * 12 and teapots * 100 <= elbows * 16);
+}
+
+test "restyling keeps grown cells through consecutive updates and reset keeps audio" {
+    var sim = Model.init(7, .classic, .mixed, 3);
+    for (0..37) |_| sim.step();
+    sim.reaction = .{ .energy = 0.42, .kick = 0.79 };
+    const before = sim;
+    var grown = std.StaticBitSet(count).initEmpty();
+    for (before.events[0..before.cursor]) |e| grown.set(Model.eventIndex(e));
+    sim.restyle(.sunset, .teapot, 4);
+    sim.restyle(.jade, .classic, 4);
+    try std.testing.expect(sim.cursor == before.cursor and sim.scene == before.scene and sim.geometry_revision > before.geometry_revision);
+    for (sim.events[0..sim.cursor]) |e| try std.testing.expect(grown.isSet(Model.eventIndex(e)));
+    while (sim.cursor < sim.len) {
+        const start = sim.cursor;
+        sim.step();
+        try std.testing.expect(sim.cursor - start <= 4);
+        for (sim.events[start..sim.cursor]) |e| {
+            if (e.kind != .start) try std.testing.expect(grown.isSet(index(@intFromFloat((e.corner - scaleDir(e.dir)) / @as(Vec, @splat(7)))).?));
+            grown.set(Model.eventIndex(e));
+        }
+    }
+    sim.reset(42);
+    try std.testing.expect(sim.seed == 42 and sim.cursor == 4 and sim.clear == 0 and sim.theme == .jade);
+    try std.testing.expectEqual(before.reaction, sim.reaction);
+}
+
+fn scaleDir(d: Vec) Vec {
+    return d * @as(Vec, @splat(7));
 }

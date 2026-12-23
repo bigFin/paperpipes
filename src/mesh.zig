@@ -13,12 +13,41 @@ fn cross(a: Vec, b: Vec) Vec {
 fn fraction(i: usize, n: usize) f32 {
     return @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n));
 }
+fn unit(v: Vec) Vec {
+    return scale(v, 1 / @sqrt(@reduce(.Add, v * v)));
+}
+
+// Utah silhouette: foot, rounded belly, flared lid and its finial, in one lathe.
+// Three windows in the lathe meet the two handle ends and the spout. Joining
+// their edges rather than overlapping solids gives one closed, orientable shell.
+const profile = [_][2]f32{ // radius, height (bottom to top)
+    .{ 0.78, -1.21 }, .{ 0.98, -1.18 }, .{ 1.19, -1.00 },
+    .{ 1.51, -0.56 }, .{ 1.61, -0.12 }, .{ 1.62, 0.12 },
+    .{ 1.55, 0.34 },  .{ 1.44, 0.58 },  .{ 1.16, 0.80 },
+    .{ 1.09, 0.86 },  .{ 1.19, 0.89 },  .{ 1.18, 0.99 },
+    .{ 0.98, 1.09 },  .{ 0.68, 1.24 },  .{ 0.34, 1.30 },
+    .{ 0.17, 1.34 },  .{ 0.25, 1.43 },  .{ 0.27, 1.53 },
+    .{ 0.19, 1.62 },  .{ 0.09, 1.65 },
+};
+const lathe_sides = 24;
+const sweep_sides = 12;
+const handle_rows = 13;
+const spout_rows = 15;
+const windows = [_]struct { row: usize, col: usize }{
+    .{ .row = 2, .col = 0 }, .{ .row = 2, .col = 12 }, .{ .row = 6, .col = 12 },
+};
+const teapot_vertices = profile.len * lathe_sides + 2 - windows.len * 3 + (handle_rows + spout_rows) * sweep_sides + 1;
+const teapot_indices = profile.len * lathe_sides * 6 - windows.len * 8 * 6 + (handle_rows + 1 + spout_rows) * sweep_sides * 6 + sweep_sides * 3;
+
+fn colOffset(col: usize, delta: i32) usize {
+    return @intCast(@mod(@as(i32, @intCast(col)) + delta, lathe_sides));
+}
 
 pub const Range = struct { offset: usize, data: []const u8 };
 pub const Mesh = struct {
     vertices: std.ArrayList(Vertex) = .empty,
     indices: std.ArrayList(u32) = .empty,
-    scene: u64 = 0,
+    revision: u64 = 0,
     built: usize = 0,
     material: model.Material = undefined,
 
@@ -52,22 +81,26 @@ pub const Mesh = struct {
                     v += 3 * 144 + 2 * 104;
                     i += 3 * 768 + 2 * 576;
                 },
+                .teapot => {
+                    v += teapot_vertices;
+                    i += teapot_indices;
+                },
             }
         }
         return .{ v * @sizeOf(Vertex), i * @sizeOf(u32) };
     }
     pub fn update(m: *Mesh, alloc: std.mem.Allocator, sim: *const model.Model) ![2]Range {
-        if (m.scene != sim.scene) {
+        if (m.revision != sim.geometry_revision) {
             m.vertices.clearRetainingCapacity();
             m.indices.clearRetainingCapacity();
-            m.scene = sim.scene;
+            m.revision = sim.geometry_revision;
             m.built = 0;
         }
         const offsets = [2]usize{ m.bytes()[0].len, m.bytes()[1].len };
         while (m.built < sim.cursor) : (m.built += 1) {
             // Reserve the largest possible event (tube plus a teapot) atomically.
-            try m.vertices.ensureUnusedCapacity(alloc, 16 + 3 * 144 + 2 * 104);
-            try m.indices.ensureUnusedCapacity(alloc, 48 + 3 * 768 + 2 * 576);
+            try m.vertices.ensureUnusedCapacity(alloc, 16 + @max(teapot_vertices, 3 * 144 + 2 * 104));
+            try m.indices.ensureUnusedCapacity(alloc, 48 + @max(teapot_indices, 3 * 768 + 2 * 576));
             m.append(sim.events[m.built], sim.fitting());
         }
         var ranges: [2]Range = undefined;
@@ -111,6 +144,134 @@ pub const Mesh = struct {
             }
         }
     }
+    fn point(m: *Mesh, p: Vec) u32 {
+        const index: u32 = @intCast(m.vertices.items.len);
+        m.vertices.appendAssumeCapacity(.{ .position = p, .normal = @splat(0), .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness } });
+        return index;
+    }
+    fn stitch(m: *Mesh, a: []const u32, b: []const u32) void {
+        for (a, b, 0..) |x, y, j| {
+            const k = (j + 1) % a.len;
+            m.indices.appendSliceAssumeCapacity(&.{ x, a[k], y, y, a[k], b[k] });
+        }
+    }
+    fn seal(m: *Mesh, ring_ids: []const u32, pole: u32, top: bool) void {
+        for (ring_ids, 0..) |x, j| {
+            const y = ring_ids[(j + 1) % ring_ids.len];
+            m.indices.appendSliceAssumeCapacity(if (top) &.{ x, y, pole } else &.{ pole, y, x });
+        }
+    }
+    fn sweepRing(m: *Mesh, center: Vec, u: Vec, v: Vec, radius: f32) [sweep_sides]u32 {
+        var ids: [sweep_sides]u32 = undefined;
+        for (&ids, 0..) |*id, j| {
+            const angle = fraction(j, sweep_sides) * 2 * pi;
+            id.* = m.point(center + scale(scale(u, @cos(angle)) + scale(v, @sin(angle)), radius));
+        }
+        return ids;
+    }
+    fn teapot(m: *Mesh, p: Vec, d: Vec, next: Vec) void {
+        const first_vertex = m.vertices.items.len;
+        const first_index = m.indices.items.len;
+        var rings: [profile.len][lathe_sides]u32 = undefined;
+        for (&rings, profile, 0..) |*row, rh, i| {
+            for (row, 0..) |*id, j| {
+                for (windows) |hole| {
+                    const col = (j + lathe_sides + 2 - hole.col) % lathe_sides;
+                    if (i == hole.row + 1 and col >= 1 and col <= 3) break;
+                } else {
+                    const angle = fraction(j, lathe_sides) * 2 * pi;
+                    id.* = m.point(.{ rh[0] * @cos(angle), rh[1], -rh[0] * @sin(angle) });
+                }
+            }
+        }
+        m.seal(&rings[0], m.point(.{ 0, -1.21, 0 }), false);
+        for (1..profile.len) |i| {
+            for (0..lathe_sides) |j| {
+                for (windows) |hole| {
+                    if ((i == hole.row + 1 or i == hole.row + 2) and (j + lathe_sides + 2 - hole.col) % lathe_sides < 4) break;
+                } else {
+                    const k = (j + 1) % lathe_sides;
+                    m.indices.appendSliceAssumeCapacity(&.{ rings[i - 1][j], rings[i - 1][k], rings[i][j], rings[i][j], rings[i - 1][k], rings[i][k] });
+                }
+            }
+        }
+        m.seal(&rings[profile.len - 1], m.point(.{ 0, 1.66, 0 }), true);
+
+        var seams: [windows.len][sweep_sides]u32 = undefined;
+        const cols = [sweep_sides]i32{ 0, -1, -2, -2, -2, -1, 0, 1, 2, 2, 2, 1 };
+        const rows = [sweep_sides]usize{ 2, 2, 2, 1, 0, 0, 0, 0, 0, 1, 2, 2 };
+        for (&seams, windows, 0..) |*seam, hole, i| {
+            for (seam, rows, cols) |*id, row, col| {
+                id.* = rings[hole.row + if (i == 1) 2 - row else row][colOffset(hole.col, col)];
+            }
+        }
+        var prev = seams[2];
+        for (0..handle_rows) |i| {
+            // Let the upper join taper toward the handle rather than folding
+            // its inside edge back below the bottom of the body's window.
+            const t = 0.14 + 0.765 * fraction(i, handle_rows - 1);
+            const a = t * pi;
+            const q: Vec = .{ -1.33 - 1.12 * @sin(a), 0.68 * @cos(a), 0 };
+            const u = unit(.{ -0.68 * @sin(a), 1.12 * @cos(a), 0 });
+            const row = m.sweepRing(q, u, .{ 0, 0, -1 }, 0.22 + 0.025 * @cos(a));
+            m.stitch(&prev, &row);
+            prev = row;
+        }
+        m.stitch(&prev, &seams[1]);
+
+        prev = seams[0];
+        var q: Vec = undefined;
+        var u: Vec = undefined;
+        for (0..spout_rows - 2) |i| {
+            // Start clear of the belly and ease into the bend. A tight bend
+            // at the widest ring would fold the inner surface of the spout.
+            const t = fraction(i, spout_rows - 3);
+            q = .{ 1.80 + 0.84 * t + 0.16 * t * t, -0.52 + 0.17 * t + 0.72 * t * t * (1 + t), 0 };
+            u = unit(.{ -0.17 - 1.44 * t - 2.16 * t * t, 0.84 + 0.32 * t, 0 });
+            const row = m.sweepRing(q, u, .{ 0, 0, 1 }, 0.44 - 0.26 * t + 0.07 * t * t * t * t);
+            m.stitch(&prev, &row);
+            prev = row;
+        }
+        const forward: Vec = .{ u[1], -u[0], 0 };
+        for ([_]f32{ 0.155, 0.128 }, [_]f32{ 0.02, -0.16 }) |radius, offset| {
+            const row = m.sweepRing(q + scale(forward, offset), u, .{ 0, 0, 1 }, radius);
+            m.stitch(&prev, &row);
+            prev = row;
+        }
+        m.seal(&prev, m.point(q - scale(forward, 0.17)), true);
+
+        // Angle-weighted vertex normals keep the lid, joins and recessed lip
+        // smooth without biasing normals toward larger neighboring triangles.
+        var faces = std.mem.window(u32, m.indices.items[first_index..], 3, 3);
+        while (faces.next()) |tri| {
+            const verts = m.vertices.items;
+            const a: Vec = verts[tri[0]].position;
+            const b: Vec = verts[tri[1]].position;
+            const c: Vec = verts[tri[2]].position;
+            const n = unit(cross(b - a, c - a));
+            const es = [3]Vec{ unit(b - a), unit(c - b), unit(a - c) };
+            for (tri, 0..) |id, j| {
+                const angle = std.math.acos(std.math.clamp(-@reduce(.Add, es[j] * es[(j + 2) % 3]), -1, 1));
+                verts[id].normal = @as(Vec, verts[id].normal) + scale(n, angle);
+            }
+        }
+        // Keep the ornament clear of vertically routed pipes by putting its
+        // up axis perpendicular to both connections on vertical turns.
+        var up: Vec = .{ 0, 1, 0 };
+        if (d[1] != 0 or next[1] != 0) {
+            up = @abs(cross(d, next));
+        }
+        // Point the spout away from both stubs. The handle sits on their
+        // inside diagonal without being hidden along either pipe's axis.
+        const x = unit(d - next);
+        const z = cross(x, up);
+        for (m.vertices.items[first_vertex..]) |*v| {
+            const pos = v.position;
+            const n = v.normal;
+            v.position = p + scale(x, pos[0]) + scale(up, pos[1]) + scale(z, pos[2]);
+            v.normal = unit(scale(x, n[0]) + scale(up, n[1]) + scale(z, n[2]));
+        }
+    }
     fn append(m: *Mesh, e: model.Event, fitting: ?model.Material) void {
         m.material = e.material;
         const p = e.corner;
@@ -130,6 +291,7 @@ pub const Mesh = struct {
             .tube => {},
             .end, .ball => m.sphere(p, 1.530734, 1),
             .pot => m.pot(p),
+            .teapot => m.teapot(p, d, e.next),
             .elbow => for (0..5) |i| {
                 const a = fraction(i, 4) * pi / 2;
                 const radial = scale(e.next, @cos(a)) - scale(d, @sin(a));
@@ -179,7 +341,7 @@ test "classic mesh counts for capped runs and scene rollover" {
 
 test "full plans fit exact GPU storage and grow identically in batches" {
     const alloc = std.testing.allocator;
-    for ([_]model.Joints{ .classic, .mixed }) |style| {
+    for (std.enums.values(model.Joints)) |style| {
         var sim = model.Model.init(2, .jade, style, model.default_pipe_count);
         var incremental: Mesh = .{};
         defer incremental.deinit(alloc);
@@ -195,4 +357,51 @@ test "full plans fit exact GPU storage and grow identically in batches" {
             try std.testing.expectEqualSlices(u8, a, b);
         }
     }
+}
+
+test "Utah teapot is one closed shell with outward unit normals and elbow clearance" {
+    const alloc = std.testing.allocator;
+    var mesh: Mesh = .{ .material = .{ .color = .{ 1, 1, 1 } } };
+    defer mesh.deinit(alloc);
+    try mesh.vertices.ensureUnusedCapacity(alloc, teapot_vertices);
+    try mesh.indices.ensureUnusedCapacity(alloc, teapot_indices);
+    mesh.teapot(@splat(0), .{ 1, 0, 0 }, .{ 0, 0, 1 });
+    try std.testing.expectEqual(teapot_vertices, mesh.vertices.items.len);
+    try std.testing.expectEqual(teapot_indices, mesh.indices.items.len);
+    for (mesh.vertices.items) |v| {
+        const n: Vec = v.normal;
+        try std.testing.expectApproxEqAbs(@as(f32, 1), @reduce(.Add, n * n), 1e-5);
+        try std.testing.expect(@reduce(.And, @abs(@as(Vec, v.position)) < @as(Vec, @splat(3.1))));
+    }
+    var edges: std.AutoHashMap([2]u32, u2) = .init(alloc);
+    defer edges.deinit();
+    var seen = std.StaticBitSet(teapot_vertices).initEmpty();
+    var volume: f32 = 0;
+    var faces = std.mem.window(u32, mesh.indices.items, 3, 3);
+    while (faces.next()) |tri| {
+        const a: Vec = mesh.vertices.items[tri[0]].position;
+        const b: Vec = mesh.vertices.items[tri[1]].position;
+        const c: Vec = mesh.vertices.items[tri[2]].position;
+        const face = cross(b - a, c - a);
+        try std.testing.expect(@reduce(.Add, face * face) > 1e-10);
+        const face_normal = unit(face);
+        volume += @reduce(.Add, a * cross(b, c)) / 6;
+        for (tri, 0..) |x, j| {
+            const corner_normal: Vec = mesh.vertices.items[x].normal;
+            try std.testing.expect(@reduce(.Add, face_normal * corner_normal) > 0);
+            seen.set(x);
+            const y = tri[(j + 1) % 3];
+            const edge = try edges.getOrPut(.{ @min(x, y), @max(x, y) });
+            if (!edge.found_existing) edge.value_ptr.* = 0;
+            const direction: u2 = if (x < y) 1 else 2;
+            try std.testing.expect(edge.value_ptr.* & direction == 0);
+            edge.value_ptr.* |= direction;
+        }
+    }
+    try std.testing.expect(volume > 8);
+    try std.testing.expectEqual(teapot_vertices, seen.count());
+    var values = edges.valueIterator();
+    while (values.next()) |value| try std.testing.expectEqual(3, value.*);
+    // A connected closed shell with a single handle has Euler characteristic 0.
+    try std.testing.expectEqual(teapot_vertices + teapot_indices / 3, edges.count());
 }

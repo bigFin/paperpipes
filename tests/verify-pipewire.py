@@ -2,6 +2,7 @@
 """Run under dbus-run-session; use only a private Wayland and synthetic audio graph."""
 import contextlib
 import ctypes
+import fcntl
 import json
 import math
 import os
@@ -10,10 +11,12 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess as sp
 import sys
 import tempfile
+import termios
 import time
 import wave
 
@@ -55,8 +58,12 @@ def ignore_sigchld():
 
 
 @contextlib.contextmanager
-def app(*args, path=None, trace=None, inherit_ignored_sigchld=False, wayland_debug=False):
+def app(*args, path=None, trace=None, inherit_ignored_sigchld=False, wayland_debug=False, managed=False, stdin=None):
     read, write = os.pipe2(os.O_CLOEXEC)
+    if managed:
+        args = ("--live-control", *args)
+        if stdin is None:
+            stdin = sp.PIPE
     prefix = () if trace is None else trace_args(trace)
     child_env = dict(os.environ) if path is None else dict(os.environ, PATH=str(path))
     if wayland_debug:
@@ -64,7 +71,7 @@ def app(*args, path=None, trace=None, inherit_ignored_sigchld=False, wayland_deb
     with os.fdopen(read, "rb", buffering=0) as reader, tempfile.TemporaryFile() as log:
         try:
             with process(*prefix, BIN, "--status-fd", str(write), "--seed", "7", *args,
-                         pass_fds=(write,), stderr=log, env=child_env,
+                         pass_fds=(write,), stderr=log, env=child_env, stdin=stdin,
                          preexec_fn=ignore_sigchld if inherit_ignored_sigchld else None) as child:
                 os.close(write)
                 write = -1
@@ -75,6 +82,7 @@ def app(*args, path=None, trace=None, inherit_ignored_sigchld=False, wayland_deb
                 def ready():
                     assert select.select([reader], [], [], 8)[0], logs()
                     assert reader.readline() == b"READY\n", logs()
+                    return reader
 
                 yield child, ready, logs
         finally:
@@ -270,6 +278,92 @@ def missing_checks(root):
     return path
 
 
+def live_control_checks(sink):
+    def expect(reader, line, logs):
+        assert select.select([reader], [], [], 5)[0], logs()[-2000:]
+        actual = reader.readline()
+        assert actual == line, (actual, line)
+
+    with app("--audio", "--freeze-at", "650", managed=True, wayland_debug=True) as (child, ready, logs):
+        reader = ready()
+        pid = wait_for(lambda: capture_pid(child, logs), "recorder before live STYLE")
+        initial_links = wait_for(lambda: pair(pid), "monitor before live STYLE")
+        assert all(n == sink for n, _, _ in initial_links)
+        original = screenshot()
+        changed = []
+        for command, reply in (
+            (b"STYLE 1 theme=sunset camera=orbit finish=metallic speed=2.0 pipes=4 joints=teapot\n", b"OK 1\n"),
+            (b"RESET 2 seed=42\n", b"OK 2\n"),
+            (b"STYLE 3 speed=99\n", b"ERR 3 InvalidSpeed\n"),
+        ):
+            previous = screenshot()
+            child.stdin.write(command)
+            child.stdin.flush()
+            expect(reader, reply, logs)
+            if reply.startswith(b"OK"):
+                def different():
+                    scene = screenshot()
+                    assert sum(scene) > 10000, "live control showed a blank frame"
+                    return scene if scene != previous else None
+
+                scene = wait_for(different, "live command did not draw a new frame")
+                changed.append(sum(any(a != b for a, b in zip(scene[i:i+3], previous[i:i+3]))
+                                   for i in range(0, len(scene), 3)))
+                assert scene != original
+            else:
+                time.sleep(0.12)
+                assert screenshot() == previous, "invalid STYLE partially changed the scene"
+            assert child.poll() is None and capture_pid(child, logs) == pid and pair(pid) == initial_links
+            print(f"live control: {reply.decode().strip()}", flush=True)
+
+        # The existing layer and buffers are retained; no NULL-buffer commit
+        # can withdraw the surface while a style is being swapped.
+        trace = logs()
+        assert trace.count(b".get_layer_surface(") == 1
+        assert not re.search(rb"wl_surface[@#]\d+\.attach\((?:nil|null|\(nil\))", trace, re.I)
+        child.stdin.write(b"STYLE 4 " + b"x" * 8192 + b"\nSTYLE 5 speed=.25\nRESET 6\nSTYLE 7")
+        child.stdin.close()
+        for line in (b"ERR 4 LineTooLong\n", b"OK 5\n", b"OK 6\n", b""):
+            expect(reader, line, logs)
+        assert child.wait(timeout=5) == 0 and not Path(f"/proc/{pid}").exists()
+        print(f"live control: PID {child.pid}, recorder PID {pid} and stereo links unchanged; "
+              f"{changed} changed pixels; one layer, no detach; ordered EOF exit 0", flush=True)
+
+    with app("--freeze-at", "650", managed=True) as (child, ready, _):
+        reader = ready()
+        assert fcntl.fcntl(reader, fcntl.F_SETPIPE_SZ, 4096) == 4096
+        child.stdin.write((b"STYLE " + b"1" * 3000 + b"\n") * 2)
+        begin = time.monotonic()
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+        elapsed = time.monotonic() - begin
+        assert 1.8 < elapsed < 3.5, elapsed
+        assert reader.read() == b"OK " + b"1" * 3000 + b"\n"
+        print(f"live control: backpressured EOF exited 0 in {elapsed:.3f}s", flush=True)
+
+
+def half_close_check():
+    parent, renderer = socket.socketpair()
+    with parent, renderer, app("--freeze-at", "650", managed=True, stdin=renderer) as (child, ready, _):
+        renderer.close()
+        reader = ready()
+        assert fcntl.fcntl(reader, fcntl.F_SETPIPE_SZ, 4096) == 4096
+        # One 4096-byte reply fills the pipe exactly. The 4079-byte command
+        # leaves room for the next two commands in the same 512-byte read:
+        # one queues a blocked reply, and the other remains buffered.
+        seq = b"1" * (4096 - len(b"ERR  UnknownCommand\n"))
+        parent.sendall(b"X " + seq + b"\nSTYLE 2\nSTYLE 3\n")
+        wait_for(lambda: struct.unpack("i", fcntl.ioctl(reader, termios.FIONREAD, b"\0" * 4))[0] == 4096,
+                 "first reply did not fill the status pipe")
+        begin = time.monotonic()
+        parent.shutdown(socket.SHUT_WR)
+        assert child.wait(timeout=4) == 0
+        elapsed = time.monotonic() - begin
+        assert 1.8 < elapsed < 3.5, elapsed
+        assert reader.read() == b"ERR " + seq + b" UnknownCommand\n"
+        print(f"live control: socket SHUT_WR with buffered commands and full 4096-byte status pipe exited 0 in {elapsed:.3f}s", flush=True)
+
+
 def wayland_frame_times(log):
     tags = re.findall(rb"\[\s*([\d:.]+)\][^\n]*wl_surface[@#]\d+\.attach\(wl_buffer", log)
     times = []
@@ -441,6 +535,8 @@ with tempfile.TemporaryDirectory(prefix="pp-pw-") as tmp:
             sink = create("pp.sink", "Audio/Sink")
             call("wpctl", "set-default", str(sink))
             visual_checks(root, sink)
+            live_control_checks(sink)
+            half_close_check()
             path = missing_checks(root)
             low_fps_check(root, path)
             lifecycle_checks(path)

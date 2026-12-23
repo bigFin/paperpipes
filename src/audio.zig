@@ -62,6 +62,81 @@ pub fn testBeat(seconds: f64) Reaction {
     return .{ .energy = 0.16 + 0.52 * kick, .kick = kick };
 }
 
+/// Sample-clock envelope for export. Reuse the live meter's time constants
+/// and gains, but update at each sample so render FPS never shifts its clock
+/// or drops a hit between two video frames.
+pub const Offline = struct {
+    const Wav = @import("wav.zig").Wav;
+    const Coeff = [2]f32;
+    start: u64 = 0,
+    low: [2]f32 = @splat(0),
+    avg: f32 = 0,
+    level: Reaction = .{},
+    lowpass: f32,
+    average: Coeff,
+    energy: Coeff,
+    kick: Coeff,
+
+    fn coeff(seconds: f64, attack: f64, release: f64) Coeff {
+        return .{ @floatCast(1 - @exp(-seconds / attack)), @floatCast(1 - @exp(-seconds / release)) };
+    }
+    fn follow(value: *f32, target: f32, c: Coeff) void {
+        value.* += (target - value.*) * c[@intFromBool(target < value.*)];
+        // Do not quantize attack steps at high sample rates.
+        if (target == 0 and value.* < 0.0005) value.* = 0;
+    }
+    pub fn init(rate: u32) Offline {
+        const seconds = 1 / @as(f64, @floatFromInt(rate));
+        return .{
+            .lowpass = @floatCast(1 - @exp(-seconds * 2 * std.math.pi * 100)),
+            .average = coeff(seconds, 0.20, 0.38),
+            .energy = coeff(seconds, 0.035, 0.16),
+            .kick = coeff(seconds, 0.018, 0.11),
+        };
+    }
+    fn sample(a: *Offline, pcm: [2]f32) Reaction {
+        for (&a.low, pcm) |*low, x| {
+            low.* += a.lowpass * (x - low.*);
+            if (x == 0 and @abs(low.*) < 0.00001) low.* = 0;
+        }
+        const bass = @max(@abs(a.low[0]), @abs(a.low[1]));
+        const onset = @max(0, bass - 1.5 * a.avg - 0.014);
+        follow(&a.avg, bass, a.average);
+        follow(&a.level.energy, @min(1, 3.2 * @max(@abs(pcm[0]), @abs(pcm[1]))), a.energy);
+        follow(&a.level.kick, @min(1, 6 * onset), a.kick);
+        return a.level;
+    }
+    pub fn frame(a: *Offline, wav: Wav, frame_index: u64, fps: u32) !Reaction {
+        // A sample belongs to the interval containing its timestamp. Ceiling
+        // division assigns each exactly once even at non-divisible rates.
+        const end = ((frame_index + 1) * wav.sampleRate() + fps - 1) / fps;
+        var peak = a.level;
+        var pcm: [1024][2]f32 = undefined;
+        while (a.start < end) {
+            if (a.start >= wav.samples and a.avg == 0 and a.low[0] == 0 and a.low[1] == 0 and a.level.energy == 0 and a.level.kick == 0) break;
+            const slice = pcm[0..@min(pcm.len, end - a.start)];
+            try wav.read(a.start, slice);
+            for (slice) |p| {
+                const level = a.sample(p);
+                peak.energy = @max(peak.energy, level.energy);
+                peak.kick = @max(peak.kick, level.kick);
+            }
+            a.start += slice.len;
+        }
+        a.start = end;
+        return peak;
+    }
+};
+
+test "offline sample meter captures short opposite-channel hits and releases" {
+    var meter = Offline.init(48000);
+    for (0..240) |_| _ = meter.sample(.{ 1, -1 });
+    const peak = meter.level;
+    try std.testing.expect(peak.kick > 0.15 and peak.energy > 0.10);
+    for (0..48000) |_| _ = meter.sample(.{ 0, 0 });
+    try std.testing.expect(meter.level.kick < 0.001 and meter.level.energy < 0.001);
+}
+
 pub const Input = struct {
     const jitter = 60 * std.time.ns_per_ms;
     const decay_step = 20 * std.time.ns_per_ms;

@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Bounded command framing and sequence echo adapted from Paperdrop.
+const std = @import("std");
+const posix = std.posix;
+const model = @import("model.zig");
+const eq = std.mem.eql;
+const max_line = 4096;
+const separators = " \t\r";
+
+const Line = struct {
+    text: []const u8,
+    overflow: bool = false,
+
+    fn sequence(self: Line) ?[]const u8 {
+        var words = std.mem.tokenizeAny(u8, self.text, separators);
+        _ = words.next() orelse return null;
+        const seq = words.next() orelse return null;
+        if (self.overflow and words.index == self.text.len) return null;
+        const digits = if (seq[0] == '+' or seq[0] == '-') seq[1..] else seq;
+        return if (decimal(digits)) seq else null;
+    }
+};
+
+const Reader = struct {
+    // One extra byte distinguishes a complete token at the limit from a
+    // clipped one. Discard the rest of a long line until its newline.
+    bytes: [max_line + 1]u8 = undefined,
+    len: usize = 0,
+
+    fn push(r: *Reader, byte: u8) ?Line {
+        if (byte == '\n') {
+            defer r.len = 0;
+            return .{ .text = r.bytes[0..r.len], .overflow = r.len > max_line };
+        }
+        if (r.len < r.bytes.len) {
+            r.bytes[r.len] = byte;
+            r.len += 1;
+        }
+        return null;
+    }
+};
+
+const Style = struct {
+    theme: model.Theme,
+    joints: model.Joints,
+    camera: model.Camera,
+    finish: model.Finish,
+    speed: f64,
+    pipes: u4,
+};
+const Command = union(enum) { style: Style, reset: ?u64 };
+const Key = enum { theme, joints, camera, finish, speed, pipes };
+
+fn decimal(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
+fn parse(line: Line, current: Style) !Command {
+    if (line.overflow or line.text.len > max_line) return error.LineTooLong;
+    const text = if (std.mem.endsWith(u8, line.text, "\r")) line.text[0 .. line.text.len - 1] else line.text;
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+    for (text) |byte| if ((byte < 0x20 and byte != '\t') or byte == 0x7f) return error.InvalidCharacter;
+    if (line.sequence() == null) return error.InvalidSequence;
+    var words = std.mem.tokenizeAny(u8, text, separators);
+    const verb = words.next().?;
+    _ = words.next().?;
+    if (eq(u8, verb, "RESET")) {
+        const arg = words.next() orelse return .{ .reset = null };
+        if (words.next() != null) return error.ExtraArguments;
+        if (!std.mem.startsWith(u8, arg, "seed=") or !decimal(arg[5..])) return error.InvalidSeed;
+        return .{ .reset = std.fmt.parseUnsigned(u64, arg[5..], 10) catch return error.InvalidSeed };
+    }
+    if (!eq(u8, verb, "STYLE")) return error.UnknownCommand;
+    var style = current;
+    var seen: std.EnumSet(Key) = .initEmpty();
+    while (words.next()) |word| {
+        const split = std.mem.indexOfScalar(u8, word, '=') orelse return error.InvalidAssignment;
+        const key = std.meta.stringToEnum(Key, word[0..split]) orelse return error.UnknownKey;
+        const value = word[split + 1 ..];
+        if (value.len == 0 or std.mem.indexOfScalar(u8, value, '=') != null) return error.InvalidAssignment;
+        if (seen.contains(key)) return error.DuplicateKey;
+        seen.insert(key);
+        switch (key) {
+            .theme => style.theme = std.meta.stringToEnum(model.Theme, value) orelse return error.InvalidTheme,
+            .joints => style.joints = std.meta.stringToEnum(model.Joints, value) orelse return error.InvalidJoints,
+            .camera => style.camera = std.meta.stringToEnum(model.Camera, value) orelse return error.InvalidCamera,
+            .finish => style.finish = std.meta.stringToEnum(model.Finish, value) orelse return error.InvalidFinish,
+            .speed => {
+                for (value) |ch| if (std.mem.indexOfScalar(u8, "0123456789.eE+-", ch) == null) return error.InvalidSpeed;
+                style.speed = try model.parseSpeed(value);
+            },
+            .pipes => {
+                if (!decimal(value)) return error.InvalidPipeCount;
+                style.pipes = std.fmt.parseUnsigned(u4, value, 10) catch return error.InvalidPipeCount;
+                if (style.pipes == 0 or style.pipes > model.max_pipe_count) return error.InvalidPipeCount;
+            },
+        }
+    }
+    return .{ .style = style };
+}
+
+pub const Session = struct {
+    pub const drain_grace = 2 * std.time.ns_per_s;
+    reader: Reader = .{},
+    chunk: [512]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+    reply: [max_line + 64]u8 = undefined,
+    reply_start: usize = 0,
+    reply_end: usize = 0,
+    eof: bool = false,
+    drain_until: ?u64 = null,
+    speed: f64,
+
+    pub fn pending(s: *const Session) bool {
+        return s.reply_start != s.reply_end;
+    }
+    pub fn buffered(s: *const Session) bool {
+        return s.start != s.end;
+    }
+    pub fn hangup(s: *Session, now: u64) void {
+        if (s.drain_until == null) s.drain_until = now +| drain_grace;
+    }
+    pub fn queue(s: *Session, line: []const u8) void {
+        std.debug.assert(!s.pending());
+        @memcpy(s.reply[0..line.len], line);
+        s.reply_start = 0;
+        s.reply_end = line.len;
+    }
+    pub fn flush(s: *Session, fd: *?i32) !void {
+        if (!s.pending()) return;
+        const n = posix.write(fd.*.?, s.reply[s.reply_start..s.reply_end]) catch |err| switch (err) {
+            error.WouldBlock => return,
+            error.BrokenPipe => {
+                fd.* = null;
+                s.reply_start = s.reply_end;
+                return;
+            },
+            else => return err,
+        };
+        if (n == 0) return error.WriteZero;
+        s.reply_start += n;
+    }
+    fn command(s: *Session, line: Line, sim: *model.Model, frozen: ?usize) !void {
+        const cmd = try parse(line, .{ .theme = sim.theme, .joints = sim.joints, .camera = sim.camera, .finish = sim.finish, .speed = s.speed, .pipes = sim.pipe_count });
+        switch (cmd) {
+            .style => |style| {
+                sim.restyle(style.theme, style.joints, style.pipes);
+                if (sim.camera == .static and style.camera == .orbit) sim.phase = 0.52;
+                sim.camera = style.camera;
+                sim.finish = style.finish;
+                s.speed = style.speed;
+            },
+            .reset => |seed| {
+                sim.reset(seed orelse sim.seed);
+                if (frozen) |segments| sim.freezeAt(segments);
+            },
+        }
+    }
+    // One nonblocking chunk and at most one command per loop. A burst or a
+    // blocked reply cannot starve frame commits, audio, or shutdown signals.
+    pub fn receive(s: *Session, fd: ?i32, sim: *model.Model, frozen: ?usize, now: u64) !bool {
+        if (s.eof) return false;
+        if (!s.buffered()) {
+            const n = posix.read(posix.STDIN_FILENO, &s.chunk) catch |err| switch (err) {
+                error.WouldBlock => return false,
+                else => return err,
+            };
+            s.start = 0;
+            s.end = n;
+            if (n == 0) {
+                s.hangup(now);
+                s.eof = true;
+                return false;
+            }
+        }
+        if (s.pending()) return false;
+        while (s.buffered()) {
+            const byte = s.chunk[s.start];
+            s.start += 1;
+            const line = s.reader.push(byte) orelse continue;
+            const seq = line.sequence() orelse return false;
+            const result = s.command(line, sim, frozen);
+            if (fd != null) {
+                s.reply_start = 0;
+                const reply = if (result) |_| try std.fmt.bufPrint(&s.reply, "OK {s}\n", .{seq}) else |err| try std.fmt.bufPrint(&s.reply, "ERR {s} {s}\n", .{ seq, @errorName(err) });
+                s.reply_end = reply.len;
+            }
+            return if (result) |_| true else |_| false;
+        }
+        return false;
+    }
+};
+
+const initial: Style = .{ .theme = .classic, .joints = .classic, .camera = .static, .finish = .glossy, .speed = 1, .pipes = 1 };
+
+test "STYLE is atomic, accepts all fields and preserves omitted values" {
+    const line: Line = .{ .text = "STYLE -004 theme=sunset camera=orbit finish=metallic speed=2.0 pipes=4 joints=teapot\r" };
+    try std.testing.expectEqualStrings("-004", line.sequence().?);
+    const style = (try parse(line, initial)).style;
+    try std.testing.expectEqual(Style{ .theme = .sunset, .joints = .teapot, .camera = .orbit, .finish = .metallic, .speed = 2, .pipes = 4 }, style);
+    try std.testing.expectEqual(style, (try parse(.{ .text = "STYLE 2" }, style)).style);
+    try std.testing.expectError(error.InvalidSpeed, parse(.{ .text = "STYLE 3 theme=jade speed=99" }, style));
+    try std.testing.expectError(error.InvalidSpeed, parse(.{ .text = "STYLE 3 speed=nan" }, style));
+    try std.testing.expectError(error.DuplicateKey, parse(.{ .text = "STYLE 3 pipes=1 pipes=2" }, style));
+    try std.testing.expectError(error.InvalidPipeCount, parse(.{ .text = "STYLE 3 pipes=9" }, style));
+    try std.testing.expectError(error.UnknownKey, parse(.{ .text = "STYLE 3 count=3" }, style));
+}
+
+test "RESET checks seed, arity, encoding and command framing" {
+    try std.testing.expectEqual(@as(?u64, null), (try parse(.{ .text = "RESET 1" }, initial)).reset);
+    try std.testing.expectEqual(std.math.maxInt(u64), (try parse(.{ .text = "RESET +1 seed=18446744073709551615" }, initial)).reset.?);
+    try std.testing.expectError(error.InvalidSeed, parse(.{ .text = "RESET 2 seed=-1" }, initial));
+    try std.testing.expectError(error.ExtraArguments, parse(.{ .text = "RESET 2 seed=1 seed=2" }, initial));
+    try std.testing.expectError(error.InvalidSequence, parse(.{ .text = "RESET 1_1" }, initial));
+    try std.testing.expectError(error.InvalidUtf8, parse(.{ .text = "RESET 2 \xff" }, initial));
+    try std.testing.expectError(error.InvalidCharacter, parse(.{ .text = "RESET 2\r seed=5" }, initial));
+    try std.testing.expectError(error.UnknownCommand, parse(.{ .text = "OTHER 2" }, initial));
+    var reader: Reader = .{};
+    for ("STYLE 11" ++ " " ** (max_line - 8)) |byte| try std.testing.expect(reader.push(byte) == null);
+    try std.testing.expect((try parse(reader.push('\n').?, initial)) == .style);
+    for ("STYLE 12 " ++ "x" ** (max_line * 2)) |byte| try std.testing.expect(reader.push(byte) == null);
+    const overflow = reader.push('\n').?;
+    try std.testing.expectEqualStrings("12", overflow.sequence().?);
+    try std.testing.expectError(error.LineTooLong, parse(overflow, initial));
+    for ("RESET 13") |byte| try std.testing.expect(reader.push(byte) == null);
+    try std.testing.expect((try parse(reader.push('\n').?, initial)) == .reset);
+}
