@@ -25,6 +25,10 @@ pub const Renderer = struct {
     resolution: i32 = -1,
     removal: i32 = -1,
     orbit: i32 = -1,
+    elevation: i32 = -1,
+    finish: i32 = -1,
+    energy: i32 = -1,
+    kick: i32 = -1,
     buffers: [2]u32 = undefined,
     scene: ?u64 = null,
 
@@ -100,6 +104,10 @@ pub const Renderer = struct {
         r.resolution = c.glGetUniformLocation(r.program, "resolution");
         r.removal = c.glGetUniformLocation(r.program, "removal");
         r.orbit = c.glGetUniformLocation(r.program, "orbit");
+        r.elevation = c.glGetUniformLocation(r.program, "elevation");
+        r.finish = c.glGetUniformLocation(r.program, "finishMode");
+        r.energy = c.glGetUniformLocation(r.program, "uAudioEnergy");
+        r.kick = c.glGetUniformLocation(r.program, "uAudioKick");
         var vao: u32 = 0;
         c.glGenVertexArrays(1, &vao);
         c.glBindVertexArray(vao);
@@ -141,7 +149,12 @@ pub const Renderer = struct {
         c.glUniform1f(r.aspect, w / h);
         c.glUniform2f(r.resolution, w, h);
         c.glUniform1f(r.removal, @as(f32, @floatFromInt(sim.clear)) / 81);
-        c.glUniform2f(r.orbit, @floatCast(@cos(sim.yaw)), @floatCast(@sin(sim.yaw)));
+        const yaw, const pitch = sim.cameraAngles();
+        c.glUniform2f(r.orbit, @floatCast(@cos(yaw)), @floatCast(@sin(yaw)));
+        c.glUniform2f(r.elevation, @floatCast(@cos(pitch)), @floatCast(@sin(pitch)));
+        c.glUniform1i(r.finish, @intFromEnum(sim.finish));
+        c.glUniform1f(r.energy, sim.reaction.energy);
+        c.glUniform1f(r.kick, sim.reaction.kick);
         c.glDrawElements(c.GL_TRIANGLES, @intCast(m.indices.items.len), c.GL_UNSIGNED_INT, null);
         if (c.glGetError() != c.GL_NO_ERROR) return error.GLDraw;
     }

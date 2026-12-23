@@ -8,6 +8,8 @@ pub const Theme = enum {
     cyber,
     copper,
     mono,
+    nord,
+    sunset,
 
     fn palette(theme: Theme) []const Material {
         return switch (theme) {
@@ -17,6 +19,8 @@ pub const Theme = enum {
             .cyber => &cyber,
             .copper => &copper,
             .mono => &mono,
+            .nord => &nord,
+            .sunset => &sunset,
         };
     }
     fn fitting(theme: Theme) ?Material {
@@ -26,10 +30,15 @@ pub const Theme = enum {
             .cyber => material(0xD8EDFF, 0.94, 0.18), // chrome
             .copper => material(0xB4B4A9, 0.77, 0.43), // pewter
             .mono => material(0xBAC7D7, 0.92, 0.21), // polished steel
+            .nord => material(0xD8DEE9, 0.75, 0.32), // snow silver
+            .sunset => material(0xE8B862, 0.84, 0.38), // brushed gold
         };
     }
 };
 pub const Joints = enum { classic, mixed };
+pub const Camera = enum { static, orbit, drift };
+pub const Finish = enum(i32) { glossy = 0, matte = 1, metallic = 2 };
+pub const Reaction = struct { energy: f32 = 0, kick: f32 = 0 };
 pub const Material = struct {
     color: Vec,
     metallic: f32 = -1, // Keep the original lighting on classic and jade.
@@ -56,6 +65,14 @@ const copper = [_]Material{
 const mono = [_]Material{
     material(0xA9B4BF, 0.78, 0.39), material(0x555A60, 0.60, 0.52),
     material(0xEBEBE7, 0.19, 0.38), material(0x32343B, 0.28, 0.32),
+};
+const nord = [_]Material{
+    material(0x81A1C1, 0.26, 0.38), material(0x5EAAA8, 0.28, 0.46),
+    material(0xC7E7F2, 0.14, 0.36), material(0x515D88, 0.36, 0.54),
+};
+const sunset = [_]Material{
+    material(0xC46650, 0.15, 0.54), material(0xFF917C, 0.20, 0.41),
+    material(0xB84C8C, 0.34, 0.43), material(0x572C59, 0.39, 0.52),
 };
 pub const default_pipe_count = 1;
 pub const max_pipe_count = 8;
@@ -110,7 +127,10 @@ pub const Model = struct {
     clear: u8 = 0,
     scene: u64 = 0,
     progress: f64 = 0,
-    yaw: f64 = 0,
+    camera: Camera = .static,
+    finish: Finish = .glossy,
+    reaction: Reaction = .{},
+    phase: f64 = 0,
 
     pub fn init(seed: u64, theme: Theme, joints: Joints, pipe_count: u4) Model {
         std.debug.assert(pipe_count >= 1 and pipe_count <= max_pipe_count);
@@ -246,9 +266,24 @@ pub const Model = struct {
             m.plan();
         }
     }
+    pub fn cameraAngles(m: *const Model) [2]f64 {
+        return switch (m.camera) {
+            .static => .{ 0, 0 },
+            .orbit => .{ m.phase, 0 },
+            .drift => .{ -0.24 + 0.20 * @sin(m.phase), 0.14 + 0.09 * @cos(m.phase) },
+        };
+    }
+    pub fn advanceCamera(m: *Model, seconds: f64, speed: f64) void {
+        const period: f64 = switch (m.camera) {
+            .static => return,
+            .orbit => 80,
+            .drift => 24,
+        };
+        const momentum = 1 + 0.23 * @as(f64, m.reaction.energy);
+        m.phase = @mod(m.phase + seconds * speed * momentum * (2 * std.math.pi / period), 2 * std.math.pi);
+    }
     pub fn advance(m: *Model, ticks: f64, seconds: f64, speed: f64) void {
-        const orbit_period_seconds = 80.0;
-        m.yaw = @mod(m.yaw + seconds * speed * (2 * std.math.pi / orbit_period_seconds), 2 * std.math.pi);
+        m.advanceCamera(seconds, speed);
         m.progress += ticks * speed;
         while (m.progress >= 1) {
             m.progress -= 1;
@@ -317,6 +352,7 @@ test "freeze counts segments, exhausted scene clears and restarts" {
 }
 
 test "all palettes keep the seeded walk and use each color before repeating" {
+    try std.testing.expectEqual(8, std.enums.values(Theme).len);
     const baseline = Model.init(7, .classic, .mixed, 1);
     for (std.enums.values(Theme)) |theme| {
         const sim = Model.init(7, theme, .mixed, 1);
@@ -379,6 +415,7 @@ test "one through eight growing pipes replay deterministically without changing 
 
 test "fractional playback rate scales growth and smooth camera motion independently of route" {
     var slow = Model.init(42, .classic, .classic, 1);
+    slow.camera = .orbit;
     var default = slow;
     var fast = slow;
     const seconds = 1.0 / 30.0;
@@ -390,10 +427,35 @@ test "fractional playback rate scales growth and smooth camera motion independen
     try std.testing.expectEqual(@as(usize, 2), slow.cursor);
     try std.testing.expectEqual(@as(usize, 5), default.cursor);
     try std.testing.expectEqual(@as(usize, 7), fast.cursor);
-    try std.testing.expectApproxEqAbs(default.yaw, slow.yaw * 4, 1e-12);
-    try std.testing.expectApproxEqAbs(default.yaw * 1.5, fast.yaw, 1e-12);
+    try std.testing.expectApproxEqAbs(default.phase, slow.phase * 4, 1e-12);
+    try std.testing.expectApproxEqAbs(default.phase * 1.5, fast.phase, 1e-12);
     const before = slow.cursor;
-    const angle = slow.yaw;
+    const angle = slow.phase;
     slow.advance(1, seconds, 0.25);
-    try std.testing.expect(slow.cursor == before and slow.yaw > angle);
+    try std.testing.expect(slow.cursor == before and slow.phase > angle);
+}
+
+test "static keeps its pose, orbit wraps, and drift breathes without moving the route" {
+    var sim = Model.init(1, .classic, .classic, 1);
+    sim.reaction.energy = 1;
+    sim.advanceCamera(20, 1);
+    try std.testing.expectEqual([2]f64{ 0, 0 }, sim.cameraAngles());
+    sim.camera = .orbit;
+    sim.reaction = .{};
+    sim.advanceCamera(100, 1);
+    try std.testing.expectApproxEqAbs(std.math.pi / 2.0, sim.cameraAngles()[0], 1e-12);
+    try std.testing.expectEqual(0, sim.cameraAngles()[1]);
+    sim.camera = .drift;
+    var reactive = sim;
+    reactive.reaction.energy = 1;
+    const pose = sim.cameraAngles();
+    sim.advanceCamera(1, 1);
+    reactive.advanceCamera(1, 1);
+    try std.testing.expect(pose[0] != sim.cameraAngles()[0] and pose[1] != sim.cameraAngles()[1]);
+    try std.testing.expect(reactive.phase > sim.phase and reactive.cursor == sim.cursor);
+    for (0..120) |_| {
+        sim.advanceCamera(0.2, 1);
+        const yaw, const pitch = sim.cameraAngles();
+        try std.testing.expect(@abs(yaw) <= 0.44 and pitch >= 0.05 and pitch <= 0.23);
+    }
 }

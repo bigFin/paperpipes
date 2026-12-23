@@ -19,14 +19,18 @@ BIN = str(Path(sys.argv[1]).resolve())
 ENV = dict(os.environ)
 for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
     ENV.pop(key, None)
+ENV["LIBGL_ALWAYS_SOFTWARE"] = "1"
 SPEC = ("--theme", "everforest", "--joints", "mixed", "--seed", "7",
         "--speed", "1.5", "--pipe-count", "4")
 HEADER = b"paperpipes-live/1 384 216 rgba8\n"
 FRAME_SIZE = 384 * 216 * 4
+THEMES = ("classic", "jade", "everforest", "cyber", "copper", "mono", "nord", "sunset")
+CAMERAS = ("static", "orbit", "drift")
+FINISHES = ("glossy", "matte", "metallic")
 
 
-def run(*args):
-    return sp.run([BIN, *args], env=ENV, capture_output=True, check=True, timeout=20).stdout
+def run(*args, binary=BIN):
+    return sp.run([binary, *args], env=ENV, capture_output=True, check=True, timeout=20).stdout
 
 
 def read_exact(stream, size):
@@ -53,7 +57,7 @@ def png_rgba(png):
 
 def test_palettes():
     means = set()
-    for theme in ("classic", "jade", "everforest", "cyber", "copper", "mono"):
+    for theme in THEMES:
         png = run("--seed", "7", "--theme", theme, "--joints", "mixed",
                   "--export-still-png", "384", "216")
         rgba = png_rgba(png)
@@ -64,6 +68,89 @@ def test_palettes():
         assert means_rgb not in means, (theme, means_rgb)
         means.add(means_rgb)
         print(f"{theme:10} lit={lit:5d}, mean RGB=" + "/".join(f"{m:.4f}" for m in means_rgb))
+
+
+def test_still_matrix():
+    digests, populations = set(), []
+    for theme in THEMES:
+        for camera in CAMERAS:
+            for finish in FINISHES:
+                png = run("--seed", "7", "--theme", theme, "--joints", "mixed",
+                          "--camera", camera, "--finish", finish,
+                          "--export-still-png", "192", "108")
+                rgba = png_rgba(png)
+                assert len(rgba) == 192 * 108 * 4
+                lit = lit_pixels(rgba)
+                digest = hashlib.sha256(rgba).digest()
+                assert lit > 100 and digest not in digests, (theme, camera, finish, lit)
+                digests.add(digest)
+                populations.append(lit)
+    print(f"{len(digests)} distinct nonblank stills (8 themes × 3 cameras × 3 finishes); "
+          f"lit pixels {min(populations)}–{max(populations)}")
+
+
+def test_baseline(baseline):
+    for name, theme in (("default", ()), ("classic", ("--theme", "classic")),
+                        ("jade", ("--theme", "jade", "--joints", "mixed"))):
+        for mode, args in (("4x MSAA", ("--export-still-png", "640", "360")),
+                           ("no MSAA", ("--no-msaa", "--freeze-at", "839", "--export-still-png", "271", "401"))):
+            flags = ("--seed", "2", *theme, *args)
+            candidate, original = run(*flags), run(*flags, binary=baseline)
+            assert candidate == original, (name, mode)
+            explicit = run(*flags, "--camera", "static", "--finish", "glossy")
+            assert explicit == original, (name, mode, "explicit defaults")
+            print(f"baseline {name:7} {mode}: {len(original):6d} identical PNG bytes; "
+                  f"SHA-256 {hashlib.sha256(original).hexdigest()}")
+
+
+def frames(data, width, height, count):
+    header = f"paperpipes-live/1 {width} {height} rgba8\n".encode()
+    size = width * height * 4
+    assert data.startswith(header) and len(data) == len(header) + count * size
+    return [data[i:i + size] for i in range(len(header), len(data), size)]
+
+
+def test_preview_controls():
+    width, height = 256, 145
+    opts = ("--theme", "nord", "--seed", "7", "--no-msaa", "--pipe-count", "4")
+    hashes = set()
+    for camera in CAMERAS:
+        for finish in FINISHES:
+            style = (*opts, "--camera", camera, "--finish", finish)
+            data = run("--preview-live", *style, "--width", str(width), "--height", str(height),
+                       "--fps", "12", "--frames", "3")
+            images = frames(data, width, height, 3)
+            assert min(map(lit_pixels, images)) > 20 and len(set(images)) == 3, (camera, finish)
+            still = run(*style, "--freeze-at", "0", "--export-still-png", str(width), str(height))
+            assert images[0] == png_rgba(still), (camera, finish)
+            hashes.add(hashlib.sha256(images[0]).digest())
+    assert len(hashes) == 9
+    print("9 distinct camera/finish previews: 3 nonblank frames each; all 9 initial frames match their PNG")
+
+
+def test_beat():
+    width, height, count = 192, 108, 32
+    style = (*SPEC, "--camera", "static", "--finish", "matte")
+    stream = ("--preview-live", *style, "--width", str(width), "--height", str(height),
+              "--fps", "60", "--frames", str(count))
+    silent = frames(run(*stream), width, height, count)
+    beat_bytes = run(*stream, "--test-beat")
+    assert beat_bytes == run(*stream, "--test-beat")
+    beat = frames(beat_bytes, width, height, count)
+
+    def lifts(reference, reactive):
+        lit = lit_pixels(reference)
+        assert lit > 20 and lit_pixels(reactive) == lit, "geometry differs between audio modes"
+        delta = sum(sum(reactive[i::4]) - sum(reference[i::4]) for i in range(3))
+        return delta / (lit * 3)
+
+    first, trough, second = (lifts(silent[i], beat[i]) for i in (0, 20, 29))
+    assert min(first, second) > 5 and min(first, second) > 3 * trough, (first, trough, second)
+    still = ("--export-still-png", str(width), str(height), *style)
+    still_lift = lifts(png_rgba(run(*still)), png_rgba(run(*still, "--test-beat")))
+    assert still_lift > 5, still_lift
+    print(f"124 BPM mean RGB lift on lit pixels: first kick +{first:.2f}, trough +{trough:.2f}, "
+          f"second kick +{second:.2f}; still kick +{still_lift:.2f} (out of 255); 32 frames replay identically")
 
 
 def test_stream():
@@ -142,6 +229,11 @@ def test_shutdown():
 
 if __name__ == "__main__":
     test_palettes()
+    test_still_matrix()
+    if len(sys.argv) > 2:
+        test_baseline(Path(sys.argv[2]).resolve())
+    test_preview_controls()
+    test_beat()
     test_stream()
     test_orientation_and_pace()
     test_shutdown()

@@ -45,8 +45,15 @@ runs; closing the reader disables reporting without stopping playback.
 
 - `--seed U64` selects a repeatable route. Without it the engine picks a random seed.
 - `--frame-rate FPS` caps Wayland playback at 1–1000 frames per second (default 30).
-- `--speed 0.25..4.0` scales growth and the slow camera orbit (default `1.0`).
-  Frozen scenes and still exports keep the original fixed camera angle.
+- `--speed 0.25..4.0` scales growth and camera motion (default `1.0`).
+- `--camera static` keeps the original fixed perspective and is the default
+  in all modes. Choose `orbit` for a slow turntable around the lattice
+  (80 seconds per turn at normal speed), or `drift` for a gentle 24-second
+  float in elevation and direction. Stills and frozen scenes use the
+  opening pose of the selected camera.
+- `--finish glossy` (default) keeps each theme's original shading. `matte`
+  gives the pipes soft ceramic lighting; `metallic` uses sharper reflections
+  and more contrast at the edges. Both keep each pipe and fitting's colors.
 - `--pipe-count 1..8` grows up to that many pipes in each batch (default `1`,
   the original sequential growth). Each growth tick adds a starting ball or
   one segment per active pipe. A pipe ends at a dead end or its seeded 110–200
@@ -62,8 +69,11 @@ runs; closing the reader disables reporting without stopping playback.
   - `cyber`: electric cyan, magenta, ultraviolet and cobalt with chrome fittings.
   - `copper`: copper, verdigris, brass and bronze with pewter fittings.
   - `mono`: silver, graphite, pearl and obsidian with polished steel fittings.
+  - `nord`: frost blue, polar teal, pale ice and slate indigo with snow-silver fittings.
+  - `sunset`: terracotta, coral, twilight magenta and deep plum with brushed gold fittings.
 - `--freeze-at N` stops at N segments or the end of the first scene, whichever
-  comes first. Frozen surfaces redraw on configuration changes only.
+  comes first. Frozen surfaces redraw only on configuration changes unless
+  audio reactivity was explicitly enabled; then only the lighting changes.
 - `--no-msaa` requests exactly zero samples instead of 4× multisampling.
   If EGL cannot create the 4× configuration, context or surface, the engine
   releases those resources and retries once with a verified zero-sample config.
@@ -77,7 +87,30 @@ runs; closing the reader disables reporting without stopping playback.
   --export-still-png 1280 720 > pipes-classic.png
 ./result/bin/paperpipes --seed 2 --freeze-at 1000 --theme jade --joints mixed \
   --export-still-png 1280 720 > pipes-jade.png
+./result/bin/paperpipes --theme nord --finish matte --camera drift --seed 7 \
+  --export-still-png 1280 720 > pipes-nord.png
 ```
+
+## Audio reactivity (opt-in)
+
+With neither audio flag, PaperPipes never connects to PipeWire or starts
+audio helpers. `--audio` enables capture in live Wayland mode only and
+requires `wpctl` (WirePlumber) and `pw-record` (PipeWire) on `PATH`.
+
+- `--audio` or `--audio --audio-source desktop` listens only to the monitor
+  ports of the desktop's default output at startup. It never falls back to
+  the microphone. If that output goes away, the renderer continues without
+  audio; restart it to select a new output.
+- `--audio --audio-source mic` explicitly opts into the default input. The
+  renderer uses the audio only to compute the lighting and motion levels;
+  it does not save or play the samples.
+- `--test-beat` uses a deterministic 124 BPM envelope, without opening any
+  audio device. It works in Wayland mode, still export (sampled near a kick
+  peak), and live preview. It cannot be combined with `--audio`.
+
+Kicks briefly brighten the palette colors, and the moving cameras speed up
+slightly with the overall audio level. Unavailable audio leaves the renderer
+running silently.
 
 ## Live preview stream
 
@@ -99,7 +132,8 @@ Read one ASCII line `paperpipes-live/1 <width> <height> rgba8\n`, then read
 `width * height * 4` bytes at a time. Frames are tightly packed RGBA8 in
 top-to-bottom row order, like a decoded PNG. There are no per-frame headers
 or delimiters. Logs go to stderr. Preview accepts the same theme, joints,
-seed, speed, pipe count, and MSAA switches as wallpaper mode, but rejects
+seed, speed, pipe count, camera, finish, test beat, and MSAA switches as
+wallpaper mode, but rejects real audio capture and
 `--status-fd`, `--output`, `--screensaver`, `--export-still-png`, `--freeze-at`,
 and `--frame-rate`. Use `--fps` to set the preview frame rate.
 
@@ -114,7 +148,12 @@ bash tests/stills.sh ./result/bin/paperpipes
 python3 tests/preview.py ./result/bin/paperpipes
 # Requires sway, swaymsg, dbus-run-session and Python 3
 dbus-run-session -- python3 tests/status.py ./result/bin/paperpipes
+# Additionally requires PipeWire tools, WirePlumber, strace and grim
+dbus-run-session -- python3 tests/verify-pipewire.py ./result/bin/paperpipes
 ```
+
+Pass a second PaperPipes binary to `tests/preview.py` to compare the default,
+classic and jade PNG bytes with a baseline built using the same graphics stack.
 
 The flake pins Zig 0.15.2 and provides Wayland, the protocol scanner, GLVND
 and libpng. After fetching the inputs and dependencies, use `nix build

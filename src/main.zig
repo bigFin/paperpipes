@@ -8,6 +8,7 @@ const zwlr = wayland.zwlr;
 const wp = wayland.wp;
 const gl = @import("renderer.zig");
 const model = @import("model.zig");
+const audio = @import("audio.zig");
 const Mesh = @import("mesh.zig").Mesh;
 const alloc = std.heap.c_allocator;
 const eq = std.mem.eql;
@@ -15,9 +16,11 @@ const usage =
     \\paperpipes [--screensaver] [--output NAME] [--frame-rate FPS] [--status-fd FD]
     \\paperpipes --export-still-png WIDTH HEIGHT > still.png
     \\paperpipes --preview-live [--width PX] [--height PX] [--fps 1..60] [--frames N]
-    \\  [--seed U64] [--joints classic|mixed] [--theme classic|jade|everforest|cyber|copper|mono]
+    \\  [--seed U64] [--joints classic|mixed] [--theme classic|jade|everforest|cyber|copper|mono|nord|sunset]
+    \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic]
     \\  [--speed 0.25..4.0] [--pipe-count 1..8] [--no-msaa]
     \\  [--freeze-at N] (wallpaper or still only)
+    \\  [--audio [--audio-source desktop|mic] | --test-beat] (capture is Wayland only)
     \\
 ;
 const default_fps = 30;
@@ -26,6 +29,7 @@ const PreviewOptions = struct {
     fps: u32 = 24,
     frames: ?u32 = null,
 };
+const AudioMode = union(enum) { silent, capture: audio.Source, test_beat };
 fn positive(comptime T: type, value: []const u8, max: T, comptime err: anyerror) !T {
     const n = std.fmt.parseInt(T, value, 10) catch return err;
     if (n <= 0 or n > max) return err;
@@ -40,6 +44,9 @@ const Options = struct {
     freeze: ?usize = null,
     theme: model.Theme = .classic,
     joints: model.Joints = .classic,
+    camera: model.Camera = .static,
+    finish: model.Finish = .glossy,
+    audio_mode: AudioMode = .silent,
     size: ?gl.Size = null,
     preview: ?PreviewOptions = null,
     speed: f64 = 1.0,
@@ -52,6 +59,9 @@ const Options = struct {
         var preview_live = false;
         var preview_fields = false;
         var frame_rate_set = false;
+        var capture = false;
+        var test_beat = false;
+        var audio_source: ?audio.Source = null;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const key = args[i];
@@ -65,6 +75,14 @@ const Options = struct {
             }
             if (eq(u8, key, "--preview-live")) {
                 preview_live = true;
+                continue;
+            }
+            if (eq(u8, key, "--audio")) {
+                capture = true;
+                continue;
+            }
+            if (eq(u8, key, "--test-beat")) {
+                test_beat = true;
                 continue;
             }
             if (eq(u8, key, "--help")) return error.Help;
@@ -91,6 +109,12 @@ const Options = struct {
                 o.theme = std.meta.stringToEnum(model.Theme, value) orelse return error.InvalidTheme;
             } else if (eq(u8, key, "--joints")) {
                 o.joints = std.meta.stringToEnum(model.Joints, value) orelse return error.InvalidJoints;
+            } else if (eq(u8, key, "--camera")) {
+                o.camera = std.meta.stringToEnum(model.Camera, value) orelse return error.InvalidCamera;
+            } else if (eq(u8, key, "--finish")) {
+                o.finish = std.meta.stringToEnum(model.Finish, value) orelse return error.InvalidFinish;
+            } else if (eq(u8, key, "--audio-source")) {
+                audio_source = std.meta.stringToEnum(audio.Source, value) orelse return error.InvalidAudioSource;
             } else if (eq(u8, key, "--speed")) {
                 o.speed = std.fmt.parseFloat(f64, value) catch return error.InvalidSpeed;
                 if (!std.math.isFinite(o.speed) or o.speed < 0.25 or o.speed > 4.0) return error.InvalidSpeed;
@@ -121,6 +145,10 @@ const Options = struct {
             o.preview = preview;
         } else if (preview_fields) return error.PreviewOptionsRequirePreviewLive;
         if (o.status_fd != null and o.size != null) return error.InvalidStatusFd;
+        if (capture and test_beat) return error.ConflictingAudioOptions;
+        if (audio_source != null and !capture) return error.AudioSourceRequiresAudio;
+        if (capture and (o.preview != null or o.size != null)) return error.CaptureRequiresWayland;
+        if (capture) o.audio_mode = .{ .capture = audio_source orelse .desktop } else if (test_beat) o.audio_mode = .test_beat;
         return o;
     }
 };
@@ -129,6 +157,7 @@ const Status = struct {
     const Event = enum { waiting, ready };
     fd: ?i32,
     signal: i32,
+    input: ?*audio.Input = null,
     last: ?Event = null,
 
     fn update(s: *Status, selected: bool, all_committed: bool) !void {
@@ -138,13 +167,14 @@ const Status = struct {
         if (s.last == next) return;
         var line: []const u8 = if (selected) "READY\n" else "WAITING_FOR_OUTPUT\n";
         // Keep shutdown responsive even when the supervisor's pipe is full.
-        var fds = [_]posix.pollfd{
-            .{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 },
-            .{ .fd = s.signal, .events = posix.POLL.IN, .revents = 0 },
-        };
         while (line.len != 0) {
-            _ = try posix.poll(&fds, -1);
+            var fds = [_]posix.pollfd{
+                .{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 },
+                .{ .fd = s.signal, .events = posix.POLL.IN, .revents = 0 },
+            } ++ s.audioFds();
+            try s.poll(&fds, -1);
             if (fds[1].revents != 0) return;
+            if (fds[0].revents == 0) continue;
             // posix.write retries EINTR.
             const n = posix.write(fd, line) catch |err| switch (err) {
                 error.WouldBlock => continue,
@@ -158,6 +188,16 @@ const Status = struct {
             line = line[n..];
         }
         s.last = next;
+    }
+
+    fn audioFds(s: *Status) [2]posix.pollfd {
+        return if (s.input) |input| input.pollfds() else @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    }
+
+    fn poll(s: *Status, fds: *[4]posix.pollfd, timeout: i32) !void {
+        _ = try posix.poll(fds, if (s.input) |input| input.limitWait(timeout) else timeout);
+        if (fds[1].revents != 0) return;
+        if (s.input) |input| input.service(fds[2].revents, fds[3].revents);
     }
 };
 fn logicalAxis(mode: u32, factor: u64, fallback: u32) u32 {
@@ -181,6 +221,7 @@ const Output = struct {
     fractional: ?*wp.FractionalScaleV1 = null,
     window: ?*wl.EglWindow = null,
     pending: ?*wl.Callback = null,
+    rendered_reaction_gen: u64 = 0,
     egl: gl.Surface = null,
     width: u32 = 0,
     height: u32 = 0,
@@ -279,11 +320,14 @@ const Output = struct {
         cb.destroy();
         o.pending = null;
     }
+    fn needsFrame(o: *const Output, animate: bool, reaction_gen: u64) bool {
+        return o.dirty or (o.pending == null and (animate or o.rendered_reaction_gen != reaction_gen));
+    }
     fn bufferSize(o: *const Output) gl.Size {
         const factor = o.scale120();
         return .{ .w = @intCast((o.width * factor + 60) / 120), .h = @intCast((o.height * factor + 60) / 120) };
     }
-    fn render(o: *Output, r: *gl.Renderer, m: *Mesh, sim: *const model.Model) !void {
+    fn render(o: *Output, r: *gl.Renderer, m: *Mesh, sim: *const model.Model, reaction_gen: u64) !void {
         const size = o.bufferSize();
         if (o.dirty) {
             if (o.viewport) |vp| vp.setDestination(@intCast(o.width), @intCast(o.height)) else o.surface.?.setBufferScale(@intCast(o.scale));
@@ -300,6 +344,7 @@ const Output = struct {
             o.pending.?.setListener(*Output, frameDone, o);
         }
         try r.draw(o.egl, size, m, sim, true);
+        o.rendered_reaction_gen = reaction_gen;
     }
     fn destroy(o: *Output, r: *gl.Renderer) void {
         if (o.pending) |cb| cb.destroy();
@@ -372,20 +417,20 @@ const Registry = struct {
         if (env.compositor) |comp| comp.destroy();
     }
 };
-fn wait(display: *wl.Display, signal: i32, timeout: i32) !bool {
+fn wait(display: *wl.Display, status: *Status, timeout: i32) !bool {
     if (!display.prepareRead()) return false;
     var prepared = true;
     defer if (prepared) display.cancelRead();
     var fds = [_]posix.pollfd{
         .{ .fd = display.getFd(), .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = signal, .events = posix.POLL.IN, .revents = 0 },
-    };
+        .{ .fd = status.signal, .events = posix.POLL.IN, .revents = 0 },
+    } ++ status.audioFds();
     switch (display.flush()) {
         .SUCCESS => {},
         .AGAIN => fds[0].events |= posix.POLL.OUT,
         else => return error.Flush,
     }
-    _ = try posix.poll(&fds, timeout);
+    try status.poll(&fds, timeout);
     if (fds[1].revents != 0) return true;
     if (fds[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0) return error.Disconnected;
     if (fds[0].revents & posix.POLL.IN != 0) {
@@ -394,6 +439,12 @@ fn wait(display: *wl.Display, signal: i32, timeout: i32) !bool {
     }
     return false;
 }
+fn updateReaction(current: *model.Reaction, generation: *u64, next: model.Reaction) void {
+    if (current.energy == next.energy and current.kick == next.kick) return;
+    current.* = next;
+    generation.* +%= 1;
+}
+
 fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
     const display = try wl.Display.connect(null);
     defer display.disconnect();
@@ -409,12 +460,20 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
     var timer = try std.time.Timer.start();
     const period = std.time.ns_per_s / opts.fps;
     const seconds = 1.0 / @as(f64, @floatFromInt(opts.fps));
-    var deadline: ?u64 = null;
+    const growing = opts.freeze == null;
+    const beat = opts.audio_mode == .test_beat;
+    const animated = growing or beat;
+    var reaction_gen: u64 = 0;
+    var deadline: u64 = 0;
+    var beat_seconds: f64 = 0;
     while (true) {
         if (display.dispatchPending() != .SUCCESS or env.failed) return error.Dispatch;
+        if (status.input) |input| updateReaction(&sim.reaction, &reaction_gen, input.reaction());
         const now = timer.read();
-        const tick = deadline != null and now >= deadline.?;
+        const tick = now >= deadline;
         var active = false;
+        var drew = false;
+        var wants_frame = false;
         const closed = env.retire(&r, Output.destroy);
         var selected = false;
         var all_committed = true;
@@ -430,26 +489,51 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
             // Don't let a covered output hold up the others. If none can
             // accept a frame, block until the compositor wakes us.
             if (o.pending != null and !o.dirty) continue;
-            if (!active and tick) sim.advance(1, seconds, opts.speed);
+            if (!active and tick and deadline != 0) {
+                if (beat) {
+                    beat_seconds += seconds;
+                    updateReaction(&sim.reaction, &reaction_gen, audio.testBeat(beat_seconds));
+                }
+                if (growing) sim.advance(1, seconds, opts.speed);
+            }
             active = true;
-            if (o.dirty or tick) {
-                try o.render(&r, m, sim);
+            if ((o.dirty or tick) and o.needsFrame(growing, reaction_gen)) {
+                try o.render(&r, m, sim, reaction_gen);
+                drew = true;
                 if (opts.status_fd != null and !o.committed) {
                     // EGL has swapped the buffer, unlike the empty commit in open().
                     o.surface.?.commit();
                     o.committed = true;
                 }
             }
+            wants_frame = wants_frame or o.needsFrame(animated, reaction_gen);
             all_committed = all_committed and o.committed;
         }
         if (opts.status_fd == null and opts.overlay and closed and !selected) return;
         try status.update(selected, all_committed);
-        if (active and opts.freeze == null and (tick or deadline == null)) {
-            deadline = now + period;
-        }
-        const timeout: i32 = if (active and deadline != null) @intCast(@max(1, (deadline.? -| timer.read() + 999999) / 1000000)) else -1;
-        if (try wait(display, status.signal, timeout)) break;
+        // Audio polls update the envelope, not this deadline. Keep it even
+        // while idle so new PCM or a late frame callback cannot bypass the cap.
+        if (drew or (active and tick and animated)) deadline = timer.read() + period;
+        const timeout: i32 = if (wants_frame) @intCast(@max(1, (deadline -| timer.read() + 999999) / 1000000)) else -1;
+        if (try wait(display, status, timeout)) break;
     }
+}
+
+test "a frozen peer with a pending callback still owes the final silent generation" {
+    var current: model.Reaction = .{};
+    var gen: u64 = 0;
+    updateReaction(&current, &gen, .{ .energy = 0.6, .kick = 0.7 });
+    var available: Output = .{ .id = 1, .proxy = undefined, .dirty = false, .rendered_reaction_gen = gen };
+    var covered: Output = .{ .id = 2, .proxy = undefined, .dirty = false, .rendered_reaction_gen = gen, .pending = @ptrFromInt(0x1000) };
+    updateReaction(&current, &gen, .{});
+    try std.testing.expectEqual(2, gen);
+    try std.testing.expect(available.needsFrame(false, gen) and !covered.needsFrame(false, gen));
+    available.rendered_reaction_gen = gen;
+    updateReaction(&current, &gen, .{});
+    covered.pending = null; // Callback after the other output already went silent.
+    try std.testing.expect(!available.needsFrame(false, gen) and covered.needsFrame(false, gen));
+    covered.rendered_reaction_gen = gen;
+    try std.testing.expect(!covered.needsFrame(false, gen));
 }
 
 const PreviewOutput = struct {
@@ -494,7 +578,7 @@ const PreviewOutput = struct {
     }
 };
 
-fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, sim: *model.Model, m: *Mesh, signal: i32) !void {
+fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool, sim: *model.Model, m: *Mesh, signal: i32) !void {
     const fd = PreviewOutput.fd;
     const flags = std.os.linux.fcntl(fd, posix.F.GETFL, 0);
     if (std.os.linux.E.init(flags) != .SUCCESS or flags & 3 == 0) return error.InvalidStdout;
@@ -516,6 +600,7 @@ fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, sim: *model.Mode
     var header: [64]u8 = undefined;
     if (!try out.write(try std.fmt.bufPrint(&header, "paperpipes-live/1 {d} {d} rgba8\n", .{ preview.size.w, preview.size.h }))) return;
     var remaining = preview.frames;
+    var frame: u64 = 0;
     while (try out.write(pixels)) {
         if (remaining) |left| {
             if (left == 1) return;
@@ -523,6 +608,8 @@ fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, sim: *model.Mode
         }
         deadline = @max(deadline + period, out.timer.read());
         if (!try out.waitFor(0, deadline)) return;
+        frame += 1;
+        if (test_beat) sim.reaction = audio.testBeat(@as(f64, @floatFromInt(frame)) * seconds);
         sim.advance(default_fps * seconds, seconds, speed);
         pixels = try capture.read(m, sim);
     }
@@ -530,7 +617,7 @@ fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, sim: *model.Mode
 
 fn attempt(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
     if (opts.preview) |preview| {
-        try previewLive(preview, opts.msaa, opts.speed, sim, m, status.signal);
+        try previewLive(preview, opts.msaa, opts.speed, opts.audio_mode == .test_beat, sim, m, status.signal);
     } else if (opts.size) |size| {
         var r = try gl.Renderer.init(null, opts.msaa);
         defer r.deinit();
@@ -539,10 +626,10 @@ fn attempt(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
         try capture.exportPng(m, sim);
     } else try live(opts, sim, m, status);
 }
-fn run(opts: Options, sim: *model.Model, m: *Mesh, signal: i32, comptime start: anytype) !void {
+fn run(opts: Options, sim: *model.Model, m: *Mesh, signal: i32, input: ?*audio.Input, comptime start: anytype) !void {
     // Unwind all surfaces before replacing the shared EGL config/context.
     // The model and retained mesh live outside both attempts.
-    var status: Status = .{ .fd = opts.status_fd, .signal = signal };
+    var status: Status = .{ .fd = opts.status_fd, .signal = signal, .input = input };
     start(opts, sim, m, &status) catch |err| {
         if (!opts.msaa) return err;
         switch (err) {
@@ -571,6 +658,8 @@ pub fn main() !u8 {
             std.log.err("invalid or non-writable status fd: {d}", .{fd});
             return 2;
         }
+        // Do not hand the supervisor's reporting pipe to either audio helper.
+        _ = try posix.fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC);
         posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
     }
     defer if (opts.status_fd) |fd| posix.close(fd);
@@ -582,14 +671,25 @@ pub fn main() !u8 {
         if (opts.preview != null) posix.sigaddset(&mask, posix.SIG.PIPE);
         posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
         if (opts.preview != null) posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
-        signal = try posix.signalfd(-1, &mask, 0);
+        signal = try posix.signalfd(-1, &mask, std.os.linux.SFD.CLOEXEC);
     }
     defer if (signal >= 0) posix.close(signal);
     var sim = model.Model.init(opts.seed orelse std.crypto.random.int(u64), opts.theme, opts.joints, opts.pipe_count);
+    sim.camera = opts.camera;
+    sim.finish = opts.finish;
+    if (sim.camera == .orbit) sim.phase = 0.52;
+    if (opts.audio_mode == .test_beat) sim.reaction = audio.testBeat(0);
     var m: Mesh = .{};
     defer m.deinit(alloc);
     if (opts.freeze) |n| sim.freezeAt(n) else if (opts.size != null) sim.freezeAt(1000);
-    try run(opts, &sim, &m, signal, attempt);
+    var input: audio.Input = .{};
+    defer input.deinit();
+    // Start only after an explicit opt-in, and before EGL can start threads.
+    if (opts.audio_mode == .capture) input.start(opts.audio_mode.capture, signal) catch |err| switch (err) {
+        error.Shutdown => return 0,
+        else => return err,
+    };
+    try run(opts, &sim, &m, signal, if (opts.audio_mode == .capture) &input else null, attempt);
     return 0;
 }
 test "status fd accepts only nonstandard decimal descriptors in live mode" {
@@ -730,15 +830,48 @@ test "MSAA context and surface failures retry once without losing the scene" {
         var sim = model.Model.init(42, .classic, .classic, model.default_pipe_count);
         var m: Mesh = .{};
         defer m.deinit(std.testing.allocator);
-        try run(.{}, &sim, &m, @intCast(i), Fake.start);
+        try run(.{}, &sim, &m, @intCast(i), null, Fake.start);
         try std.testing.expectEqual(3, sim.cursor);
     }
 }
 
-test "CLI accepts all six themes" {
-    for ([_][]const u8{ "classic", "jade", "everforest", "cyber", "copper", "mono" }, std.enums.values(model.Theme)) |name, theme| {
+test "CLI accepts all eight themes" {
+    for ([_][]const u8{ "classic", "jade", "everforest", "cyber", "copper", "mono", "nord", "sunset" }, std.enums.values(model.Theme)) |name, theme| {
         try std.testing.expectEqual(theme, (try Options.parse(&.{ "--theme", name })).theme);
     }
+}
+
+test "CLI defaults to static glossy and accepts every camera and finish in each renderer mode" {
+    const defaults = try Options.parse(&.{});
+    try std.testing.expect(defaults.camera == .static and defaults.finish == .glossy);
+    for (std.enums.values(model.Camera)) |camera| {
+        for (std.enums.values(model.Finish)) |finish| {
+            for ([_][]const []const u8{ &.{}, &.{"--preview-live"}, &.{ "--export-still-png", "1", "1" } }) |mode| {
+                var args: [8][]const u8 = undefined;
+                args[0..4].* = .{ "--camera", @tagName(camera), "--finish", @tagName(finish) };
+                @memcpy(args[4..][0..mode.len], mode);
+                const opts = try Options.parse(args[0 .. 4 + mode.len]);
+                try std.testing.expect(opts.camera == camera and opts.finish == finish);
+            }
+        }
+    }
+    try std.testing.expectError(error.InvalidCamera, Options.parse(&.{ "--camera", "roll" }));
+    try std.testing.expectError(error.InvalidFinish, Options.parse(&.{ "--finish", "glazed" }));
+}
+
+test "CLI capture requires explicit opt-in and Wayland; test beat never selects a source" {
+    try std.testing.expect((try Options.parse(&.{})).audio_mode == .silent);
+    try std.testing.expectEqual(.desktop, (try Options.parse(&.{"--audio"})).audio_mode.capture);
+    try std.testing.expectEqual(.mic, (try Options.parse(&.{ "--audio-source", "mic", "--audio" })).audio_mode.capture);
+    try std.testing.expectError(error.InvalidAudioSource, Options.parse(&.{ "--audio", "--audio-source", "loopback" }));
+    try std.testing.expectError(error.AudioSourceRequiresAudio, Options.parse(&.{ "--audio-source", "desktop" }));
+    try std.testing.expectError(error.AudioSourceRequiresAudio, Options.parse(&.{ "--test-beat", "--audio-source", "mic" }));
+    try std.testing.expectError(error.ConflictingAudioOptions, Options.parse(&.{ "--test-beat", "--audio" }));
+    try std.testing.expectError(error.ConflictingAudioOptions, Options.parse(&.{ "--audio", "--test-beat" }));
+    try std.testing.expectError(error.CaptureRequiresWayland, Options.parse(&.{ "--audio", "--preview-live" }));
+    try std.testing.expectError(error.CaptureRequiresWayland, Options.parse(&.{ "--export-still-png", "1", "1", "--audio" }));
+    for ([_][]const []const u8{ &.{"--test-beat"}, &.{ "--preview-live", "--test-beat" }, &.{ "--export-still-png", "1", "1", "--test-beat" } }) |args|
+        try std.testing.expect((try Options.parse(args)).audio_mode == .test_beat);
 }
 
 test "CLI validates speed and pipe count, including default and bounds" {
