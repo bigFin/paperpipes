@@ -1,6 +1,7 @@
 # paperpipes
 
-A native Wayland wallpaper and screensaver that grows one 3D pipe at a time.
+A native Wayland wallpaper and screensaver that grows 3D pipes, with an
+offscreen preview stream for launchers such as RunePaper.
 It needs Linux, EGL, OpenGL 3.3 Core, and a compositor with `wlr-layer-shell`,
 `wl_compositor` v4 and `wl_output` v4. Fractional scaling uses `wp_viewporter`
 and `wp_fractional_scale_v1` when available.
@@ -27,7 +28,7 @@ closes. Other displays keep their grown scene.
 
 Pass `--status-fd FD` with an inherited writable descriptor (decimal 3–2147483647),
 normally the write end of a pipe. This option cannot be used with
-`--export-still-png`. Read one newline-terminated ASCII event at a time:
+`--export-still-png` or `--preview-live`. Read one newline-terminated ASCII event at a time:
 
 - `WAITING_FOR_OUTPUT` means no target is connected after discovery, or the
   last target was removed or closed. In managed mode even an overlay stays
@@ -43,13 +44,24 @@ runs; closing the reader disables reporting without stopping playback.
 ## Playback and stills
 
 - `--seed U64` selects a repeatable route. Without it the engine picks a random seed.
-- `--frame-rate FPS` caps playback at 1–1000 frames per second (default 30).
-  Each tick adds a starting ball or one segment. A pipe ends at a dead end or
-  its seeded 110–200 segment limit. Once a pipe ends with at least 80% of the
-  lattice occupied, the scene dissolves in tiles and the next scene begins.
+- `--frame-rate FPS` caps Wayland playback at 1–1000 frames per second (default 30).
+- `--speed 0.25..4.0` scales growth and the slow camera orbit (default `1.0`).
+  Frozen scenes and still exports keep the original fixed camera angle.
+- `--pipe-count 1..8` grows up to that many pipes in each batch (default `1`,
+  the original sequential growth). Each growth tick adds a starting ball or
+  one segment per active pipe. A pipe ends at a dead end or its seeded 110–200
+  segment limit. Once the planned pipes fill at least 80% of the lattice, the
+  scene dissolves in tiles and the next scene begins. Changing the count
+  changes the order of growth, not the seeded routes.
 - `--joints classic` uses toroidal turns. `mixed` substitutes balls and occasional
-  procedural teapots. `--theme classic` and `--theme jade` select the Windows 95
-  and Osaka Jade palettes without changing the walk.
+  procedural teapots. `--theme` changes colors and finishes without changing
+  the walk:
+  - `classic` (default): Windows 95 colors and the original lighting.
+  - `jade`: Osaka Jade colors and the original lighting.
+  - `everforest`: Everforest Dark Medium colors with matte finishes and cream fittings.
+  - `cyber`: electric cyan, magenta, ultraviolet and cobalt with chrome fittings.
+  - `copper`: copper, verdigris, brass and bronze with pewter fittings.
+  - `mono`: silver, graphite, pearl and obsidian with polished steel fittings.
 - `--freeze-at N` stops at N segments or the end of the first scene, whichever
   comes first. Frozen surfaces redraw on configuration changes only.
 - `--no-msaa` requests exactly zero samples instead of 4× multisampling.
@@ -67,14 +79,39 @@ runs; closing the reader disables reporting without stopping playback.
   --export-still-png 1280 720 > pipes-jade.png
 ```
 
+## Live preview stream
+
+```sh
+./result/bin/paperpipes --preview-live --theme everforest --joints mixed \
+  --seed 7 --speed 1.5 --pipe-count 4 --frames 6 > preview.rgba-stream
+```
+
+`--preview-live` uses the same offscreen EGL renderer as the PNG export and
+does not connect to Wayland. `--width PX` and `--height PX` default to `384`
+and `216` (each 1–16383, subject to driver limits); `--fps` defaults to `24`
+and accepts `1..60`. `--frames N` writes exactly that many frames, for a
+positive `N`, unless the stream is stopped first. Without it, playback runs
+until the reader closes the pipe or the renderer receives SIGPIPE, SIGINT,
+or SIGTERM. These stops exit successfully, even if the reader has stopped
+draining stdout. A stopped stream can end in the middle of a frame.
+
+Read one ASCII line `paperpipes-live/1 <width> <height> rgba8\n`, then read
+`width * height * 4` bytes at a time. Frames are tightly packed RGBA8 in
+top-to-bottom row order, like a decoded PNG. There are no per-frame headers
+or delimiters. Logs go to stderr. Preview accepts the same theme, joints,
+seed, speed, pipe count, and MSAA switches as wallpaper mode, but rejects
+`--status-fd`, `--output`, `--screensaver`, `--export-still-png`, `--freeze-at`,
+and `--frame-rate`. Use `--fps` to set the preview frame rate.
+
 ## Development
 
 ```sh
-nix run .#build -- test --summary all
+nix develop -c zig build test --summary all
 nix flake check
-nix build --no-link .#default
+nix build . -L
 # After nix build, with ImageMagick 7 and a working EGL driver:
 bash tests/stills.sh ./result/bin/paperpipes
+python3 tests/preview.py ./result/bin/paperpipes
 # Requires sway, swaymsg, dbus-run-session and Python 3
 dbus-run-session -- python3 tests/status.py ./result/bin/paperpipes
 ```

@@ -3,7 +3,7 @@ const std = @import("std");
 const model = @import("model.zig");
 const Vec = model.Vec;
 const pi = std.math.pi;
-const Vertex = extern struct { position: [3]f32, normal: [3]f32, color: [3]f32 };
+pub const Vertex = extern struct { position: [3]f32, normal: [3]f32, color: [3]f32, finish: [2]f32 };
 fn scale(v: Vec, k: f32) Vec {
     return v * @as(Vec, @splat(k));
 }
@@ -20,7 +20,7 @@ pub const Mesh = struct {
     indices: std.ArrayList(u32) = .empty,
     scene: u64 = 0,
     built: usize = 0,
-    color: Vec = undefined,
+    material: model.Material = undefined,
 
     pub fn deinit(m: *Mesh, alloc: std.mem.Allocator) void {
         m.vertices.deinit(alloc);
@@ -68,7 +68,7 @@ pub const Mesh = struct {
             // Reserve the largest possible event (tube plus a teapot) atomically.
             try m.vertices.ensureUnusedCapacity(alloc, 16 + 3 * 144 + 2 * 104);
             try m.indices.ensureUnusedCapacity(alloc, 48 + 3 * 768 + 2 * 576);
-            m.append(sim.events[m.built]);
+            m.append(sim.events[m.built], sim.fitting());
         }
         var ranges: [2]Range = undefined;
         for (&ranges, offsets, m.bytes()) |*r, o, b| r.* = .{ .offset = o, .data = b[o..] };
@@ -83,7 +83,7 @@ pub const Mesh = struct {
             normal[1] += @sin(latitude) / vertical;
             var p = center + scale(normal, radius);
             p[1] = center[1] + radius * normal[1] * vertical * vertical;
-            m.vertices.appendAssumeCapacity(.{ .position = p, .normal = normal, .color = m.color });
+            m.vertices.appendAssumeCapacity(.{ .position = p, .normal = normal, .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness } });
             if (row != 0) {
                 const x = base + @as(u32, @intCast(j));
                 const y = base + @as(u32, @intCast((j + 1) % sides));
@@ -111,16 +111,20 @@ pub const Mesh = struct {
             }
         }
     }
-    fn append(m: *Mesh, e: model.Event) void {
-        m.color = e.color;
+    fn append(m: *Mesh, e: model.Event, fitting: ?model.Material) void {
+        m.material = e.material;
         const p = e.corner;
-        if (e.kind == .start) return m.sphere(p, 1.530734, 1);
+        if (e.kind == .start) {
+            m.material = fitting orelse e.material;
+            return m.sphere(p, 1.530734, 1);
+        }
         const radius = 1.00001;
         const d = e.dir;
         const u: Vec = if (d[0] == 0) .{ 1, 0, 0 } else .{ 0, 1, 0 };
         const v = cross(d, u);
         m.ring(0, 8, p - scale(d, if (e.trimmed) 7 - radius else 7), u, v, 1, 0, 1);
         m.ring(1, 8, p - scale(d, if (e.kind == .elbow) radius else 0), u, v, 1, 0, 1);
+        m.material = fitting orelse e.material;
         switch (e.kind) {
             .start => unreachable,
             .tube => {},
@@ -138,9 +142,9 @@ test "append-only dirty bytes, packed stride, valid indices and idle update" {
     const alloc = std.testing.allocator;
     var m: Mesh = .{};
     defer m.deinit(alloc);
-    var sim = model.Model.init(2, .classic, .mixed);
+    var sim = model.Model.init(2, .classic, .mixed, model.default_pipe_count);
     const first = try m.update(alloc, &sim);
-    try std.testing.expectEqual(144 * 36, first[0].data.len);
+    try std.testing.expectEqual(144 * @sizeOf(Vertex), first[0].data.len);
     try std.testing.expectEqual(768 * 4, first[1].data.len);
     sim.freezeAt(1000);
     const delta = try m.update(alloc, &sim);
@@ -155,7 +159,7 @@ test "classic mesh counts for capped runs and scene rollover" {
     const alloc = std.testing.allocator;
     var m: Mesh = .{};
     defer m.deinit(alloc);
-    var sim = model.Model.init(2, .classic, .classic);
+    var sim = model.Model.init(2, .classic, .classic, model.default_pipe_count);
     sim.freezeAt(1000);
     _ = try m.update(alloc, &sim);
     var balls: usize = 0;
@@ -176,7 +180,7 @@ test "classic mesh counts for capped runs and scene rollover" {
 test "full plans fit exact GPU storage and grow identically in batches" {
     const alloc = std.testing.allocator;
     for ([_]model.Joints{ .classic, .mixed }) |style| {
-        var sim = model.Model.init(2, .jade, style);
+        var sim = model.Model.init(2, .jade, style, model.default_pipe_count);
         var incremental: Mesh = .{};
         defer incremental.deinit(alloc);
         var full: Mesh = .{};

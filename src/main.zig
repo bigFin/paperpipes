@@ -12,25 +12,46 @@ const Mesh = @import("mesh.zig").Mesh;
 const alloc = std.heap.c_allocator;
 const eq = std.mem.eql;
 const usage =
-    \\paperpipes [--screensaver] [--output NAME] [--frame-rate FPS]
-    \\  [--seed U64] [--freeze-at N] [--joints classic|mixed] [--theme classic|jade]
-    \\  [--no-msaa] [--status-fd FD | --export-still-png WIDTH HEIGHT > still.png]
+    \\paperpipes [--screensaver] [--output NAME] [--frame-rate FPS] [--status-fd FD]
+    \\paperpipes --export-still-png WIDTH HEIGHT > still.png
+    \\paperpipes --preview-live [--width PX] [--height PX] [--fps 1..60] [--frames N]
+    \\  [--seed U64] [--joints classic|mixed] [--theme classic|jade|everforest|cyber|copper|mono]
+    \\  [--speed 0.25..4.0] [--pipe-count 1..8] [--no-msaa]
+    \\  [--freeze-at N] (wallpaper or still only)
     \\
 ;
+const default_fps = 30;
+const PreviewOptions = struct {
+    size: gl.Size = .{ .w = 384, .h = 216 },
+    fps: u32 = 24,
+    frames: ?u32 = null,
+};
+fn positive(comptime T: type, value: []const u8, max: T, comptime err: anyerror) !T {
+    const n = std.fmt.parseInt(T, value, 10) catch return err;
+    if (n <= 0 or n > max) return err;
+    return n;
+}
 const Options = struct {
     overlay: bool = false,
     output: ?[]const u8 = null,
     status_fd: ?i32 = null,
-    fps: u32 = 30,
+    fps: u32 = default_fps,
     seed: ?u64 = null,
     freeze: ?usize = null,
     theme: model.Theme = .classic,
     joints: model.Joints = .classic,
     size: ?gl.Size = null,
+    preview: ?PreviewOptions = null,
+    speed: f64 = 1.0,
+    pipe_count: u4 = model.default_pipe_count,
     msaa: bool = true,
 
     fn parse(args: []const []const u8) !Options {
         var o: Options = .{};
+        var preview: PreviewOptions = .{};
+        var preview_live = false;
+        var preview_fields = false;
+        var frame_rate_set = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const key = args[i];
@@ -40,6 +61,10 @@ const Options = struct {
             }
             if (eq(u8, key, "--no-msaa")) {
                 o.msaa = false;
+                continue;
+            }
+            if (eq(u8, key, "--preview-live")) {
+                preview_live = true;
                 continue;
             }
             if (eq(u8, key, "--help")) return error.Help;
@@ -57,6 +82,7 @@ const Options = struct {
             } else if (eq(u8, key, "--seed")) {
                 o.seed = try std.fmt.parseInt(u64, value, 10);
             } else if (eq(u8, key, "--frame-rate")) {
+                frame_rate_set = true;
                 o.fps = try std.fmt.parseInt(u32, value, 10);
                 if (o.fps == 0 or o.fps > 1000) return error.InvalidFps;
             } else if (eq(u8, key, "--freeze-at")) {
@@ -65,15 +91,35 @@ const Options = struct {
                 o.theme = std.meta.stringToEnum(model.Theme, value) orelse return error.InvalidTheme;
             } else if (eq(u8, key, "--joints")) {
                 o.joints = std.meta.stringToEnum(model.Joints, value) orelse return error.InvalidJoints;
+            } else if (eq(u8, key, "--speed")) {
+                o.speed = std.fmt.parseFloat(f64, value) catch return error.InvalidSpeed;
+                if (!std.math.isFinite(o.speed) or o.speed < 0.25 or o.speed > 4.0) return error.InvalidSpeed;
+            } else if (eq(u8, key, "--pipe-count")) {
+                o.pipe_count = try positive(u4, value, model.max_pipe_count, error.InvalidPipeCount);
+            } else if (eq(u8, key, "--width")) {
+                preview.size.w = try positive(i32, value, gl.max_capture_axis, error.InvalidSize);
+                preview_fields = true;
+            } else if (eq(u8, key, "--height")) {
+                preview.size.h = try positive(i32, value, gl.max_capture_axis, error.InvalidSize);
+                preview_fields = true;
+            } else if (eq(u8, key, "--fps")) {
+                preview.fps = try positive(u32, value, 60, error.InvalidFps);
+                preview_fields = true;
+            } else if (eq(u8, key, "--frames")) {
+                preview.frames = try positive(u32, value, std.math.maxInt(u32), error.InvalidFrames);
+                preview_fields = true;
             } else if (eq(u8, key, "--export-still-png")) {
                 i += 1;
                 if (i == args.len) return error.MissingValue;
-                const w = try std.fmt.parseInt(u14, value, 10);
-                const h = try std.fmt.parseInt(u14, args[i], 10);
-                if (w == 0 or h == 0) return error.InvalidSize;
+                const w = try positive(i32, value, gl.max_capture_axis, error.InvalidSize);
+                const h = try positive(i32, args[i], gl.max_capture_axis, error.InvalidSize);
                 o.size = .{ .w = w, .h = h };
             } else return error.UnknownOption;
         }
+        if (preview_live) {
+            if (frame_rate_set or o.status_fd != null or o.output != null or o.overlay or o.size != null or o.freeze != null) return error.ConflictingPreviewOptions;
+            o.preview = preview;
+        } else if (preview_fields) return error.PreviewOptionsRequirePreviewLive;
         if (o.status_fd != null and o.size != null) return error.InvalidStatusFd;
         return o;
     }
@@ -362,6 +408,7 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
     if (env.shell == null or env.compositor == null) return error.NoLayerShell;
     var timer = try std.time.Timer.start();
     const period = std.time.ns_per_s / opts.fps;
+    const seconds = 1.0 / @as(f64, @floatFromInt(opts.fps));
     var deadline: ?u64 = null;
     while (true) {
         if (display.dispatchPending() != .SUCCESS or env.failed) return error.Dispatch;
@@ -383,7 +430,7 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
             // Don't let a covered output hold up the others. If none can
             // accept a frame, block until the compositor wakes us.
             if (o.pending != null and !o.dirty) continue;
-            if (!active and tick) sim.step();
+            if (!active and tick) sim.advance(1, seconds, opts.speed);
             active = true;
             if (o.dirty or tick) {
                 try o.render(&r, m, sim);
@@ -404,11 +451,92 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
         if (try wait(display, status.signal, timeout)) break;
     }
 }
+
+const PreviewOutput = struct {
+    const fd = posix.STDOUT_FILENO;
+    signal: i32,
+    timer: std.time.Timer,
+
+    fn waitFor(out: *PreviewOutput, events: i16, deadline: ?u64) !bool {
+        var fds = [_]posix.pollfd{
+            .{ .fd = fd, .events = events, .revents = 0 },
+            .{ .fd = out.signal, .events = posix.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            const left = if (deadline) |ns| ns -| out.timer.read() else 0;
+            const timeout: posix.timespec = .{
+                .sec = @intCast(left / std.time.ns_per_s),
+                .nsec = @intCast(left % std.time.ns_per_s),
+            };
+            _ = posix.ppoll(&fds, if (deadline != null) &timeout else null, null) catch |err| switch (err) {
+                error.SignalInterrupt => continue,
+                else => return err,
+            };
+            if (fds[1].revents != 0 or fds[0].revents & (posix.POLL.ERR | posix.POLL.HUP) != 0) return false;
+            if (fds[0].revents & posix.POLL.NVAL != 0) return error.InvalidStdout;
+            return true;
+        }
+    }
+
+    fn write(out: *PreviewOutput, bytes: []const u8) !bool {
+        var rest = bytes;
+        while (rest.len != 0) {
+            if (!try out.waitFor(posix.POLL.OUT, null)) return false;
+            const n = posix.write(fd, rest) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                error.BrokenPipe => return false,
+                else => return err,
+            };
+            if (n == 0) return error.WriteZero;
+            rest = rest[n..];
+        }
+        return true;
+    }
+};
+
+fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, sim: *model.Model, m: *Mesh, signal: i32) !void {
+    const fd = PreviewOutput.fd;
+    const flags = std.os.linux.fcntl(fd, posix.F.GETFL, 0);
+    if (std.os.linux.E.init(flags) != .SUCCESS or flags & 3 == 0) return error.InvalidStdout;
+    const nonblock: posix.O = .{ .NONBLOCK = true };
+    _ = try posix.fcntl(fd, posix.F.SETFL, flags | @as(u32, @bitCast(nonblock)));
+    defer _ = posix.fcntl(fd, posix.F.SETFL, flags) catch {};
+    var out: PreviewOutput = .{ .signal = signal, .timer = try std.time.Timer.start() };
+    if (!try out.waitFor(0, 0)) return;
+
+    var r = try gl.Renderer.init(null, msaa);
+    defer r.deinit();
+    var capture = try gl.Capture.init(&r, preview.size);
+    defer capture.deinit();
+    // Render before writing the header, so a failed EGL attempt won't corrupt stdout.
+    var pixels = try capture.read(m, sim);
+    const period = std.time.ns_per_s / preview.fps;
+    const seconds = 1.0 / @as(f64, @floatFromInt(preview.fps));
+    var deadline = out.timer.read();
+    var header: [64]u8 = undefined;
+    if (!try out.write(try std.fmt.bufPrint(&header, "paperpipes-live/1 {d} {d} rgba8\n", .{ preview.size.w, preview.size.h }))) return;
+    var remaining = preview.frames;
+    while (try out.write(pixels)) {
+        if (remaining) |left| {
+            if (left == 1) return;
+            remaining = left - 1;
+        }
+        deadline = @max(deadline + period, out.timer.read());
+        if (!try out.waitFor(0, deadline)) return;
+        sim.advance(default_fps * seconds, seconds, speed);
+        pixels = try capture.read(m, sim);
+    }
+}
+
 fn attempt(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
-    if (opts.size) |size| {
+    if (opts.preview) |preview| {
+        try previewLive(preview, opts.msaa, opts.speed, sim, m, status.signal);
+    } else if (opts.size) |size| {
         var r = try gl.Renderer.init(null, opts.msaa);
         defer r.deinit();
-        try r.exportPng(size, m, sim);
+        var capture = try gl.Capture.init(&r, size);
+        defer capture.deinit();
+        try capture.exportPng(m, sim);
     } else try live(opts, sim, m, status);
 }
 fn run(opts: Options, sim: *model.Model, m: *Mesh, signal: i32, comptime start: anytype) !void {
@@ -446,21 +574,21 @@ pub fn main() !u8 {
         posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
     }
     defer if (opts.status_fd) |fd| posix.close(fd);
-    var sim = model.Model.init(opts.seed orelse std.crypto.random.int(u64), opts.theme, opts.joints);
-    var m: Mesh = .{};
-    defer m.deinit(alloc);
-    if (opts.freeze) |n| sim.freezeAt(n);
     var signal: i32 = -1;
-    if (opts.size != null) {
-        if (opts.freeze == null) sim.freezeAt(1000);
-    } else {
+    if (opts.size == null) {
         var mask = posix.sigemptyset();
         posix.sigaddset(&mask, posix.SIG.TERM);
         posix.sigaddset(&mask, posix.SIG.INT);
+        if (opts.preview != null) posix.sigaddset(&mask, posix.SIG.PIPE);
         posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
+        if (opts.preview != null) posix.sigaction(posix.SIG.PIPE, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
         signal = try posix.signalfd(-1, &mask, 0);
     }
     defer if (signal >= 0) posix.close(signal);
+    var sim = model.Model.init(opts.seed orelse std.crypto.random.int(u64), opts.theme, opts.joints, opts.pipe_count);
+    var m: Mesh = .{};
+    defer m.deinit(alloc);
+    if (opts.freeze) |n| sim.freezeAt(n) else if (opts.size != null) sim.freezeAt(1000);
     try run(opts, &sim, &m, signal, attempt);
     return 0;
 }
@@ -506,7 +634,7 @@ test "CLI rejects invalid and incomplete values" {
 }
 test "zero freeze builds only the starting ball even at maximum seed" {
     const opts = try Options.parse(&.{ "--seed", "18446744073709551615", "--freeze-at", "0" });
-    var sim = model.Model.init(opts.seed.?, opts.theme, opts.joints);
+    var sim = model.Model.init(opts.seed.?, opts.theme, opts.joints, opts.pipe_count);
     sim.freezeAt(opts.freeze.?);
     var mesh: Mesh = .{};
     defer mesh.deinit(std.testing.allocator);
@@ -599,10 +727,68 @@ test "MSAA context and surface failures retry once without losing the scene" {
         }
     };
     for (0..3) |i| {
-        var sim = model.Model.init(42, .classic, .classic);
+        var sim = model.Model.init(42, .classic, .classic, model.default_pipe_count);
         var m: Mesh = .{};
         defer m.deinit(std.testing.allocator);
         try run(.{}, &sim, &m, @intCast(i), Fake.start);
         try std.testing.expectEqual(3, sim.cursor);
     }
+}
+
+test "CLI accepts all six themes" {
+    for ([_][]const u8{ "classic", "jade", "everforest", "cyber", "copper", "mono" }, std.enums.values(model.Theme)) |name, theme| {
+        try std.testing.expectEqual(theme, (try Options.parse(&.{ "--theme", name })).theme);
+    }
+}
+
+test "CLI validates speed and pipe count, including default and bounds" {
+    const defaults = try Options.parse(&.{});
+    try std.testing.expectEqual(@as(f64, 1), defaults.speed);
+    try std.testing.expectEqual(@as(u4, 1), defaults.pipe_count);
+    const min = try Options.parse(&.{ "--speed", "0.25", "--pipe-count", "1" });
+    try std.testing.expect(min.speed == 0.25 and min.pipe_count == 1);
+    const max = try Options.parse(&.{ "--speed", "4.0", "--pipe-count", "8" });
+    try std.testing.expect(max.speed == 4.0 and max.pipe_count == 8);
+    for ([_][]const u8{ "nan", "inf", "-inf", "1e999", "-1", "0.249", "4.01", "hi", "" }) |value|
+        try std.testing.expectError(error.InvalidSpeed, Options.parse(&.{ "--speed", value }));
+    for ([_][]const u8{ "0", "9", "256", "1.5", "-2", "hi", "" }) |value|
+        try std.testing.expectError(error.InvalidPipeCount, Options.parse(&.{ "--pipe-count", value }));
+}
+
+test "preview live validates its defaults, dimensions, frame rate, and frame count" {
+    const defaults = (try Options.parse(&.{"--preview-live"})).preview.?;
+    try std.testing.expect(defaults.size.w == 384 and defaults.size.h == 216 and defaults.fps == 24 and defaults.frames == null);
+    const opts = try Options.parse(&.{ "--height", "1", "--preview-live", "--width", "16383", "--fps", "60", "--frames", "6", "--theme", "everforest", "--joints", "mixed", "--seed", "7", "--speed", "1.5", "--pipe-count", "4" });
+    const p = opts.preview.?;
+    try std.testing.expect(p.size.w == 16383 and p.size.h == 1 and p.fps == 60 and p.frames == 6);
+    try std.testing.expect(opts.theme == .everforest and opts.joints == .mixed and opts.seed == 7 and opts.speed == 1.5 and opts.pipe_count == 4);
+    for ([_][]const u8{ "--width", "--height", "--fps", "--frames" }) |flag| {
+        try std.testing.expectError(error.PreviewOptionsRequirePreviewLive, Options.parse(&.{ flag, "1" }));
+        try std.testing.expectError(error.MissingValue, Options.parse(&.{ "--preview-live", flag }));
+    }
+    try std.testing.expectError(error.InvalidSize, Options.parse(&.{ "--preview-live", "--width", "0" }));
+    try std.testing.expectError(error.InvalidSize, Options.parse(&.{ "--preview-live", "--height", "16384" }));
+    try std.testing.expectError(error.InvalidFps, Options.parse(&.{ "--preview-live", "--fps", "0" }));
+    try std.testing.expectError(error.InvalidFps, Options.parse(&.{ "--preview-live", "--fps", "61" }));
+    try std.testing.expectError(error.InvalidFrames, Options.parse(&.{ "--preview-live", "--frames", "0" }));
+    try std.testing.expectError(error.InvalidFrames, Options.parse(&.{ "--preview-live", "--frames", "4294967296" }));
+}
+
+test "preview live conflicts with Wayland, still export, and freeze options regardless of argument order" {
+    for ([_][]const []const u8{
+        &.{ "--status-fd", "3", "--preview-live" },
+        &.{ "--preview-live", "--output", "DP-1" },
+        &.{ "--screensaver", "--preview-live" },
+        &.{ "--export-still-png", "1", "1", "--preview-live" },
+        &.{ "--preview-live", "--freeze-at", "0" },
+    }) |args| try std.testing.expectError(error.ConflictingPreviewOptions, Options.parse(args));
+}
+
+test "preview live rejects explicit Wayland frame rate even when it equals the default" {
+    for ([_][]const u8{ "1", "30" }) |rate| {
+        try std.testing.expectError(error.ConflictingPreviewOptions, Options.parse(&.{ "--preview-live", "--frame-rate", rate, "--fps", "60" }));
+        try std.testing.expectError(error.ConflictingPreviewOptions, Options.parse(&.{ "--frame-rate", rate, "--preview-live" }));
+    }
+    try std.testing.expectEqual(@as(u32, 30), (try Options.parse(&.{ "--frame-rate", "30" })).fps);
+    try std.testing.expectEqual(@as(u32, 60), (try Options.parse(&.{ "--preview-live", "--fps", "60" })).preview.?.fps);
 }

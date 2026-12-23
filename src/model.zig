@@ -1,10 +1,65 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
 pub const Vec = @Vector(3, f32);
-pub const Theme = enum { classic, jade };
+pub const Theme = enum {
+    classic,
+    jade,
+    everforest,
+    cyber,
+    copper,
+    mono,
+
+    fn palette(theme: Theme) []const Material {
+        return switch (theme) {
+            .classic => &classic,
+            .jade => &jade,
+            .everforest => &everforest,
+            .cyber => &cyber,
+            .copper => &copper,
+            .mono => &mono,
+        };
+    }
+    fn fitting(theme: Theme) ?Material {
+        return switch (theme) {
+            .classic, .jade => null,
+            .everforest => material(0xE8D9AF, 0.10, 0.43), // warm cream
+            .cyber => material(0xD8EDFF, 0.94, 0.18), // chrome
+            .copper => material(0xB4B4A9, 0.77, 0.43), // pewter
+            .mono => material(0xBAC7D7, 0.92, 0.21), // polished steel
+        };
+    }
+};
 pub const Joints = enum { classic, mixed };
-const classic = [_]Vec{ .{ 0.86, 0.86, 0.9 }, .{ 0.2, 0.55, 0.95 }, .{ 0.95, 0.35, 0.3 }, .{ 0.3, 0.8, 0.4 }, .{ 0.98, 0.8, 0.1 }, .{ 0.75, 0.35, 0.9 } };
-const jade = [_]Vec{ .{ 0.1, 0.84, 0.56 }, .{ 0.58, 0.96, 0.75 }, .{ 0.13, 0.62, 0.61 }, .{ 0.85, 0.79, 0.46 }, .{ 0.34, 0.77, 0.88 }, .{ 0.92, 1, 0.87 } };
+pub const Material = struct {
+    color: Vec,
+    metallic: f32 = -1, // Keep the original lighting on classic and jade.
+    roughness: f32 = 0,
+};
+fn material(hex: u24, metallic: f32, roughness: f32) Material {
+    const rgb: @Vector(3, u8) = .{ @truncate(hex >> 16), @truncate(hex >> 8), @truncate(hex) };
+    return .{ .color = @as(Vec, @floatFromInt(rgb)) / @as(Vec, @splat(255)), .metallic = metallic, .roughness = roughness };
+}
+const classic = [_]Material{ .{ .color = .{ 0.86, 0.86, 0.9 } }, .{ .color = .{ 0.2, 0.55, 0.95 } }, .{ .color = .{ 0.95, 0.35, 0.3 } }, .{ .color = .{ 0.3, 0.8, 0.4 } }, .{ .color = .{ 0.98, 0.8, 0.1 } }, .{ .color = .{ 0.75, 0.35, 0.9 } } };
+const jade = [_]Material{ .{ .color = .{ 0.1, 0.84, 0.56 } }, .{ .color = .{ 0.58, 0.96, 0.75 } }, .{ .color = .{ 0.13, 0.62, 0.61 } }, .{ .color = .{ 0.85, 0.79, 0.46 } }, .{ .color = .{ 0.34, 0.77, 0.88 } }, .{ .color = .{ 0.92, 1, 0.87 } } };
+const everforest = [_]Material{
+    material(0xA7C080, 0.06, 0.64), material(0x83C092, 0.08, 0.58), material(0x7FBBB3, 0.13, 0.55),
+    material(0xDBBC7F, 0.29, 0.46), material(0xD699B6, 0.05, 0.67),
+};
+const cyber = [_]Material{
+    material(0x00CEF5, 0.52, 0.27), material(0xFA299D, 0.34, 0.31),
+    material(0xA558FC, 0.38, 0.28), material(0x3D66FA, 0.48, 0.34),
+};
+const copper = [_]Material{
+    material(0xCD835E, 0.86, 0.43), material(0x4CA99A, 0.18, 0.72),
+    material(0xB89A50, 0.83, 0.36), material(0x9F694A, 0.81, 0.53),
+};
+const mono = [_]Material{
+    material(0xA9B4BF, 0.78, 0.39), material(0x555A60, 0.60, 0.52),
+    material(0xEBEBE7, 0.19, 0.38), material(0x32343B, 0.28, 0.32),
+};
+pub const default_pipe_count = 1;
+pub const max_pipe_count = 8;
+const max_segments = 200;
 const Cell = @Vector(3, i16);
 const directions = [_]Cell{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 } };
 const count = 15 * 11 * 15;
@@ -38,32 +93,64 @@ const Stream = struct {
 pub const Event = struct {
     kind: enum { start, tube, elbow, ball, pot, end },
     corner: Vec,
-    color: Vec,
+    material: Material,
     dir: Vec = @splat(0),
     next: Vec = @splat(0),
     trimmed: bool = false,
+    round_start: bool = true,
 };
 pub const Model = struct {
     seed: u64,
     theme: Theme,
     joints: Joints,
+    pipe_count: u4,
     events: [count]Event = undefined,
     len: usize = 0,
     cursor: usize = 1,
     clear: u8 = 0,
     scene: u64 = 0,
+    progress: f64 = 0,
+    yaw: f64 = 0,
 
-    pub fn init(seed: u64, theme: Theme, joints: Joints) Model {
-        var m: Model = .{ .seed = seed, .theme = theme, .joints = joints };
+    pub fn init(seed: u64, theme: Theme, joints: Joints, pipe_count: u4) Model {
+        std.debug.assert(pipe_count >= 1 and pipe_count <= max_pipe_count);
+        var m: Model = .{ .seed = seed, .theme = theme, .joints = joints, .pipe_count = pipe_count };
         m.plan();
         return m;
+    }
+
+    pub fn fitting(m: *const Model) ?Material {
+        return m.theme.fitting();
+    }
+
+    // Routes are planned in the original order, then grown a round at a time.
+    // Each round contains the next event of every pipe still in this batch.
+    fn interleave(m: *Model, ends: []const usize) void {
+        if (ends.len <= 2) return;
+        var scratch: [max_pipe_count * (max_segments + 1)]Event = undefined;
+        const base = ends[0];
+        const group = m.events[base..ends[ends.len - 1]];
+        @memcpy(scratch[0..group.len], group);
+        var written: usize = 0;
+        for (0..max_segments + 1) |round| {
+            const first = written;
+            for (ends[0 .. ends.len - 1], ends[1..]) |start, end| {
+                if (start + round >= end) continue;
+                group[written] = scratch[start - base + round];
+                group[written].round_start = written == first;
+                written += 1;
+            }
+            if (written == group.len) break;
+        }
     }
     fn plan(m: *Model) void {
         var walk = Stream.init(m.seed, m.scene, "walk");
         var ink = Stream.init(m.seed, m.scene, "ink");
         var joint = Stream.init(m.seed, m.scene, "joint");
         var budget = Stream.init(m.seed, m.scene, "budget");
-        var colors = if (m.theme == .classic) classic else jade;
+        const palette = m.theme.palette();
+        var colors: [6]Material = undefined;
+        var previous: Vec = undefined;
         var used = [_]bool{false} ** count;
         m.len = 0;
         m.cursor = 1;
@@ -71,8 +158,11 @@ pub const Model = struct {
         // Keep the scene dense despite shorter runs. Stop before the last
         // isolated cells turn into a long sequence of single balls.
         var pipe: usize = 0;
+        var ends: [max_pipe_count + 1]usize = undefined;
+        ends[0] = 0;
+        var batch: usize = 0;
         while (m.len < count * 4 / 5) : (pipe += 1) {
-            var remaining = 110 + budget.pick(91);
+            var remaining = 110 + budget.pick(max_segments - 110 + 1);
             var skip = walk.pick(count - m.len);
             var pos: Cell = undefined;
             for (used, 0..) |taken, i| {
@@ -83,13 +173,14 @@ pub const Model = struct {
                 }
                 skip -= 1;
             }
-            const available = colors.len - pipe % colors.len;
-            if (available == colors.len) colors = if (m.theme == .classic) classic else jade;
+            const available = palette.len - pipe % palette.len;
+            if (available == palette.len) @memcpy(colors[0..palette.len], palette);
             var k = ink.pick(available);
-            if (available == colors.len and pipe != 0 and @reduce(.And, colors[k] == m.events[m.len - 1].color))
-                k = (k + 1) % colors.len;
-            const color = colors[k];
-            std.mem.copyForwards(Vec, colors[k .. colors.len - 1], colors[k + 1 ..]);
+            if (available == palette.len and pipe != 0 and @reduce(.And, colors[k].color == previous))
+                k = (k + 1) % palette.len;
+            const finish = colors[k];
+            previous = finish.color;
+            std.mem.copyForwards(Material, colors[k .. palette.len - 1], colors[k + 1 .. palette.len]);
             var prior: ?usize = null;
             while (true) {
                 used[index(pos).?] = true;
@@ -108,7 +199,7 @@ pub const Model = struct {
                     n += 3;
                 }
                 const next = if (n == 0 or remaining == 0) null else options[walk.pick(n)];
-                var e: Event = .{ .kind = .start, .corner = @floatFromInt(pos * @as(Cell, @splat(7))), .color = color };
+                var e: Event = .{ .kind = .start, .corner = @floatFromInt(pos * @as(Cell, @splat(7))), .material = finish };
                 if (prior) |d| {
                     e.dir = @floatFromInt(directions[d]);
                     e.trimmed = m.events[m.len - 1].kind == .elbow;
@@ -124,7 +215,15 @@ pub const Model = struct {
                 pos += directions[next orelse break];
                 remaining -= 1;
             }
+            batch += 1;
+            ends[batch] = m.len;
+            if (batch == m.pipe_count or m.len >= count * 4 / 5) {
+                m.interleave(ends[0 .. batch + 1]);
+                batch = 0;
+                ends[0] = m.len;
+            }
         }
+        m.skipToNextRound();
     }
     pub fn freezeAt(m: *Model, segments: usize) void {
         var left = segments;
@@ -132,9 +231,13 @@ pub const Model = struct {
             if (m.events[m.cursor].kind != .start) left -= 1;
         }
     }
+    fn skipToNextRound(m: *Model) void {
+        while (m.cursor < m.len and !m.events[m.cursor].round_start) m.cursor += 1;
+    }
     pub fn step(m: *Model) void {
         if (m.cursor < m.len) {
             m.cursor += 1;
+            m.skipToNextRound();
             return;
         }
         m.clear += 1;
@@ -143,16 +246,25 @@ pub const Model = struct {
             m.plan();
         }
     }
+    pub fn advance(m: *Model, ticks: f64, seconds: f64, speed: f64) void {
+        const orbit_period_seconds = 80.0;
+        m.yaw = @mod(m.yaw + seconds * speed * (2 * std.math.pi / orbit_period_seconds), 2 * std.math.pi);
+        m.progress += ticks * speed;
+        while (m.progress >= 1) {
+            m.progress -= 1;
+            m.step();
+        }
+    }
 };
 test "run budgets produce distinct colors early and preserve the initial corner" {
-    var sim = Model.init(42, .classic, .classic);
+    var sim = Model.init(42, .classic, .classic, default_pipe_count);
     try std.testing.expectEqual(Vec{ 49, 35, 49 }, sim.events[0].corner);
     sim.freezeAt(450);
     var starts: usize = 0;
     var run: usize = 0;
     for (sim.events[0..sim.len], 0..) |e, i| {
         if (e.kind == .start) {
-            if (i != 0) try std.testing.expect(@reduce(.Or, e.color != sim.events[i - 1].color));
+            if (i != 0) try std.testing.expect(@reduce(.Or, e.material.color != sim.events[i - 1].material.color));
             if (i < sim.cursor) starts += 1;
             run = 0;
         } else {
@@ -164,8 +276,8 @@ test "run budgets produce distinct colors early and preserve the initial corner"
 }
 test "seeded replay, lattice bounds, continuity and exclusive occupancy" {
     for ([_]u64{ 0, 2, 33, std.math.maxInt(u64) }) |seed| {
-        const a = Model.init(seed, .classic, .mixed);
-        const b = Model.init(seed, .classic, .mixed);
+        const a = Model.init(seed, .classic, .mixed, default_pipe_count);
+        const b = Model.init(seed, .classic, .mixed, default_pipe_count);
         try std.testing.expectEqual(a.len, b.len);
         var seen = [_]bool{false} ** count;
         for (a.events[0..a.len], 0..) |e, i| {
@@ -178,13 +290,13 @@ test "seeded replay, lattice bounds, continuity and exclusive occupancy" {
     }
 }
 test "jade and mixed preserve route; classic turns are elbows" {
-    const a = Model.init(2, .classic, .classic);
-    const b = Model.init(2, .jade, .mixed);
+    const a = Model.init(2, .classic, .classic, default_pipe_count);
+    const b = Model.init(2, .jade, .mixed, default_pipe_count);
     var pot = false;
     var ball = false;
     for (a.events[0..a.len], b.events[0..b.len]) |x, y| {
         try std.testing.expectEqual(x.corner, y.corner);
-        try std.testing.expect(@reduce(.Or, x.color != y.color));
+        try std.testing.expect(@reduce(.Or, x.material.color != y.material.color));
         if (y.kind == .pot or y.kind == .ball) try std.testing.expect(x.kind == .elbow);
         pot = pot or y.kind == .pot;
         ball = ball or y.kind == .ball;
@@ -192,7 +304,7 @@ test "jade and mixed preserve route; classic turns are elbows" {
     try std.testing.expect(pot and ball);
 }
 test "freeze counts segments, exhausted scene clears and restarts" {
-    var a = Model.init(2, .classic, .classic);
+    var a = Model.init(2, .classic, .classic, default_pipe_count);
     a.freezeAt(1000);
     var n: usize = 0;
     for (a.events[0..a.cursor]) |e| {
@@ -202,4 +314,86 @@ test "freeze counts segments, exhausted scene clears and restarts" {
     a.freezeAt(9999);
     for (0..84) |_| a.step();
     try std.testing.expect(a.scene == 1 and a.cursor == 1 and a.clear == 0);
+}
+
+test "all palettes keep the seeded walk and use each color before repeating" {
+    const baseline = Model.init(7, .classic, .mixed, 1);
+    for (std.enums.values(Theme)) |theme| {
+        const sim = Model.init(7, theme, .mixed, 1);
+        const palette = theme.palette();
+        var seen: u8 = 0;
+        var pipe: usize = 0;
+        for (baseline.events[0..baseline.len], sim.events[0..sim.len]) |a, b| {
+            try std.testing.expectEqual(a.corner, b.corner);
+            try std.testing.expectEqual(a.kind, b.kind);
+            if (b.kind != .start) continue;
+            if (pipe % palette.len == 0) seen = 0;
+            const k = for (palette, 0..) |p, i| {
+                if (@reduce(.And, p.color == b.material.color)) break i;
+            } else return error.NotInPalette;
+            const bit = @as(u8, 1) << @as(u3, @intCast(k));
+            try std.testing.expect(seen & bit == 0);
+            seen |= bit;
+            pipe += 1;
+        }
+        try std.testing.expect(pipe >= palette.len);
+        if (sim.fitting()) |f| {
+            try std.testing.expect(f.metallic >= 0 and f.metallic <= 1 and f.roughness > 0 and f.roughness <= 1);
+            for (palette) |p| try std.testing.expect(@reduce(.Or, p.color != f.color));
+        } else try std.testing.expect(theme == .classic or theme == .jade);
+    }
+}
+
+test "one through eight growing pipes replay deterministically without changing planned routes" {
+    const base = Model.init(7, .copper, .mixed, 1);
+    var planned: [count]Event = undefined;
+    for (base.events[0..base.len]) |e| planned[index(@intFromFloat(e.corner / @as(Vec, @splat(7)))).?] = e;
+    for (1..max_pipe_count + 1) |n| {
+        var sim = Model.init(7, .copper, .mixed, @intCast(n));
+        const replay = Model.init(7, .copper, .mixed, @intCast(n));
+        try std.testing.expectEqual(base.len, sim.len);
+        try std.testing.expectEqual(n, sim.cursor);
+        var seen = [_]bool{false} ** count;
+        for (sim.events[0..sim.len], replay.events[0..replay.len], 0..) |e, other, i| {
+            try std.testing.expectEqualDeep(e, other);
+            const p: Cell = @intFromFloat(e.corner / @as(Vec, @splat(7)));
+            const k = index(p).?;
+            try std.testing.expect(!seen[k]);
+            if (e.kind != .start) try std.testing.expect(seen[index(p - @as(Cell, @intFromFloat(e.dir))).?]);
+            seen[k] = true;
+            var normalized = e;
+            normalized.round_start = true;
+            try std.testing.expectEqualDeep(planned[k], normalized);
+            if (i < n) try std.testing.expectEqual(.start, e.kind);
+        }
+        while (sim.cursor < sim.len) {
+            const before = sim.cursor;
+            sim.step();
+            try std.testing.expect(sim.cursor - before <= n);
+        }
+        for (0..84) |_| sim.step();
+        try std.testing.expectEqual(@as(u64, 1), sim.scene);
+        try std.testing.expectEqual(n, sim.cursor);
+    }
+}
+
+test "fractional playback rate scales growth and smooth camera motion independently of route" {
+    var slow = Model.init(42, .classic, .classic, 1);
+    var default = slow;
+    var fast = slow;
+    const seconds = 1.0 / 30.0;
+    for (0..4) |_| {
+        slow.advance(1, seconds, 0.25);
+        default.advance(1, seconds, 1);
+        fast.advance(1, seconds, 1.5);
+    }
+    try std.testing.expectEqual(@as(usize, 2), slow.cursor);
+    try std.testing.expectEqual(@as(usize, 5), default.cursor);
+    try std.testing.expectEqual(@as(usize, 7), fast.cursor);
+    try std.testing.expectApproxEqAbs(default.yaw, slow.yaw * 4, 1e-12);
+    try std.testing.expectApproxEqAbs(default.yaw * 1.5, fast.yaw, 1e-12);
+    const before = slow.cursor;
+    const angle = slow.yaw;
+    slow.advance(1, seconds, 0.25);
+    try std.testing.expect(slow.cursor == before and slow.yaw > angle);
 }

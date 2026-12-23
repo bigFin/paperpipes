@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const std = @import("std");
 const Model = @import("model.zig").Model;
-const Mesh = @import("mesh.zig").Mesh;
+const geometry = @import("mesh.zig");
+const Mesh = geometry.Mesh;
+const Vertex = geometry.Vertex;
+const alloc = std.heap.c_allocator;
 const c = @cImport({
     @cDefine("GL_GLEXT_PROTOTYPES", "1");
     @cInclude("GL/glcorearb.h");
@@ -11,6 +14,7 @@ const c = @cImport({
 });
 pub const Surface = c.EGLSurface;
 pub const Size = struct { w: i32, h: i32 };
+pub const max_capture_axis = std.math.maxInt(u14);
 const targets = [_]u32{ c.GL_ARRAY_BUFFER, c.GL_ELEMENT_ARRAY_BUFFER };
 pub const Renderer = struct {
     display: c.EGLDisplay,
@@ -20,6 +24,7 @@ pub const Renderer = struct {
     aspect: i32 = -1,
     resolution: i32 = -1,
     removal: i32 = -1,
+    orbit: i32 = -1,
     buffers: [2]u32 = undefined,
     scene: ?u64 = null,
 
@@ -94,14 +99,15 @@ pub const Renderer = struct {
         r.aspect = c.glGetUniformLocation(r.program, "aspect");
         r.resolution = c.glGetUniformLocation(r.program, "resolution");
         r.removal = c.glGetUniformLocation(r.program, "removal");
+        r.orbit = c.glGetUniformLocation(r.program, "orbit");
         var vao: u32 = 0;
         c.glGenVertexArrays(1, &vao);
         c.glBindVertexArray(vao);
         c.glGenBuffers(2, &r.buffers);
         for (targets, r.buffers) |target, id| c.glBindBuffer(target, id);
-        for (0..3) |i| {
-            c.glEnableVertexAttribArray(@intCast(i));
-            c.glVertexAttribPointer(@intCast(i), 3, c.GL_FLOAT, c.GL_FALSE, 36, @ptrFromInt(i * 12));
+        inline for (.{ "position", "normal", "color", "finish" }, 0..) |field, i| {
+            c.glEnableVertexAttribArray(i);
+            c.glVertexAttribPointer(i, @sizeOf(@FieldType(Vertex, field)) / @sizeOf(f32), c.GL_FLOAT, c.GL_FALSE, @sizeOf(Vertex), @ptrFromInt(@offsetOf(Vertex, field)));
         }
         c.glEnable(c.GL_DEPTH_TEST);
         c.glEnable(c.GL_CULL_FACE);
@@ -111,6 +117,10 @@ pub const Renderer = struct {
         if (c.eglMakeCurrent(r.display, s, s, r.context) == 0) return error.MakeCurrent;
         // Frame callbacks and the shared poll deadline already pace presentation.
         if (present) _ = c.eglSwapInterval(r.display, 0);
+        try r.drawCurrent(size, m, sim);
+        if (present and c.eglSwapBuffers(r.display, s) == 0) return error.Swap;
+    }
+    fn drawCurrent(r: *Renderer, size: Size, m: *Mesh, sim: *const Model) !void {
         if (r.program == 0) try r.setup();
         const dirty = try m.update(std.heap.c_allocator, sim);
         if (r.scene != sim.scene) {
@@ -131,25 +141,60 @@ pub const Renderer = struct {
         c.glUniform1f(r.aspect, w / h);
         c.glUniform2f(r.resolution, w, h);
         c.glUniform1f(r.removal, @as(f32, @floatFromInt(sim.clear)) / 81);
+        c.glUniform2f(r.orbit, @floatCast(@cos(sim.yaw)), @floatCast(@sin(sim.yaw)));
         c.glDrawElements(c.GL_TRIANGLES, @intCast(m.indices.items.len), c.GL_UNSIGNED_INT, null);
         if (c.glGetError() != c.GL_NO_ERROR) return error.GLDraw;
-        if (present and c.eglSwapBuffers(r.display, s) == 0) return error.Swap;
     }
-    pub fn exportPng(r: *Renderer, size: Size, m: *Mesh, sim: *const Model) !void {
+};
+
+pub const Capture = struct {
+    renderer: *Renderer,
+    surface: Surface,
+    size: Size,
+    pixels: []u8,
+
+    pub fn init(r: *Renderer, size: Size) !Capture {
         const s = c.eglCreatePbufferSurface(r.display, r.config, &[_]i32{ c.EGL_WIDTH, size.w, c.EGL_HEIGHT, size.h, c.EGL_NONE }) orelse return error.Pbuffer;
-        defer r.release(s);
-        try r.draw(s, size, m, sim, false);
-        const alloc = std.heap.c_allocator;
-        const pixels = try alloc.alloc(u8, @intCast(size.w * size.h * 4));
-        defer alloc.free(pixels);
-        c.glReadPixels(0, 0, size.w, size.h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, pixels.ptr);
+        errdefer r.release(s);
+        var w: i32 = 0;
+        var h: i32 = 0;
+        if (c.eglQuerySurface(r.display, s, c.EGL_WIDTH, &w) == 0 or c.eglQuerySurface(r.display, s, c.EGL_HEIGHT, &h) == 0 or w != size.w or h != size.h) return error.Pbuffer;
+        if (c.eglMakeCurrent(r.display, s, s, r.context) == 0) return error.MakeCurrent;
+        return .{ .renderer = r, .surface = s, .size = size, .pixels = try alloc.alloc(u8, @intCast(size.w * size.h * 4)) };
+    }
+
+    pub fn deinit(capture: *Capture) void {
+        alloc.free(capture.pixels);
+        capture.renderer.release(capture.surface);
+    }
+
+    // OpenGL reads from the lower left; both consumers use top-to-bottom RGBA8.
+    pub fn read(capture: *Capture, m: *Mesh, sim: *const Model) ![]const u8 {
+        const size = capture.size;
+        try capture.renderer.drawCurrent(size, m, sim);
+        c.glReadPixels(0, 0, size.w, size.h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, capture.pixels.ptr);
         if (c.glGetError() != 0) return error.ReadPixels;
+        var scratch: [max_capture_axis * 4]u8 = undefined;
+        const stride: usize = @intCast(size.w * 4);
+        const height: usize = @intCast(size.h);
+        for (0..height / 2) |y| {
+            const a = capture.pixels[y * stride ..][0..stride];
+            const b = capture.pixels[(height - 1 - y) * stride ..][0..stride];
+            @memcpy(scratch[0..stride], a);
+            @memcpy(a, b);
+            @memcpy(b, scratch[0..stride]);
+        }
+        return capture.pixels;
+    }
+
+    pub fn exportPng(capture: *Capture, m: *Mesh, sim: *const Model) !void {
+        const pixels = try capture.read(m, sim);
         var image = std.mem.zeroes(c.png_image);
         image.version = c.PNG_IMAGE_VERSION;
-        image.width = @intCast(size.w);
-        image.height = @intCast(size.h);
+        image.width = @intCast(capture.size.w);
+        image.height = @intCast(capture.size.h);
         image.format = c.PNG_FORMAT_RGBA;
         defer c.png_image_free(&image);
-        if (c.png_image_write_to_stdio(&image, c.stdout, 0, pixels.ptr, -size.w * 4, null) == 0 or c.fflush(c.stdout) != 0) return error.WritePng;
+        if (c.png_image_write_to_stdio(&image, c.stdout, 0, pixels.ptr, capture.size.w * 4, null) == 0 or c.fflush(c.stdout) != 0) return error.WritePng;
     }
 };
