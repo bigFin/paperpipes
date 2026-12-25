@@ -27,6 +27,7 @@ pub const Renderer = struct {
     orbit: i32 = -1,
     elevation: i32 = -1,
     finish: i32 = -1,
+    wireframe: i32 = -1,
     energy: i32 = -1,
     kick: i32 = -1,
     buffers: [2]u32 = undefined,
@@ -106,6 +107,7 @@ pub const Renderer = struct {
         r.orbit = c.glGetUniformLocation(r.program, "orbit");
         r.elevation = c.glGetUniformLocation(r.program, "elevation");
         r.finish = c.glGetUniformLocation(r.program, "finishMode");
+        r.wireframe = c.glGetUniformLocation(r.program, "wireframeMode");
         r.energy = c.glGetUniformLocation(r.program, "uAudioEnergy");
         r.kick = c.glGetUniformLocation(r.program, "uAudioKick");
         var vao: u32 = 0;
@@ -153,8 +155,10 @@ pub const Renderer = struct {
         c.glUniform2f(r.orbit, @floatCast(@cos(yaw)), @floatCast(@sin(yaw)));
         c.glUniform2f(r.elevation, @floatCast(@cos(pitch)), @floatCast(@sin(pitch)));
         c.glUniform1i(r.finish, @intFromEnum(sim.finish));
+        c.glUniform1i(r.wireframe, @intFromBool(sim.wireframe));
         c.glUniform1f(r.energy, sim.reaction.energy);
         c.glUniform1f(r.kick, sim.reaction.kick);
+        c.glPolygonMode(c.GL_FRONT_AND_BACK, if (sim.wireframe) c.GL_LINE else c.GL_FILL);
         c.glDrawElements(c.GL_TRIANGLES, @intCast(m.indices.items.len), c.GL_UNSIGNED_INT, null);
         if (c.glGetError() != c.GL_NO_ERROR) return error.GLDraw;
     }

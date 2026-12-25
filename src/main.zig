@@ -11,6 +11,7 @@ const wp = wayland.wp;
 const gl = @import("renderer.zig");
 const model = @import("model.zig");
 const audio = @import("audio.zig");
+const beat_clock = @import("beat_clock.zig");
 const Wav = @import("wav.zig").Wav;
 const control = @import("control.zig");
 const Mesh = @import("mesh.zig").Mesh;
@@ -21,11 +22,13 @@ const usage =
     \\paperpipes --export-still-png WIDTH HEIGHT > still.png
     \\paperpipes --preview-live [--width PX] [--height PX] [--fps 1..60] [--frames N]
     \\paperpipes --render-frames WxH [--fps 1..240] [--audio-wav PATH] [--duration SECONDS] [--raw-rgba]
-    \\  [--seed U64] [--joints classic|mixed|teapot] [--theme classic|jade|everforest|cyber|copper|mono|nord|sunset]
-    \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic]
+    \\  [--seed U64] [--joints classic|mixed|teapot]
+    \\  [--theme classic|jade|everforest|cyber|copper|mono|nord|sunset|tokyo|amber|vapor|aurora]
+    \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic] [--wireframe]
     \\  [--speed 0.25..4.0] [--pipe-count 1..8] [--no-msaa]
     \\  [--freeze-at N] (wallpaper or still only)
     \\  [--audio [--audio-source desktop|mic] | --test-beat] (capture is Wayland only)
+    \\  [--beat-clock [PORT]] (loopback UDP PAPERBEAT/1, default 41920; merges with --audio)
     \\
 ;
 const default_fps = 30;
@@ -73,7 +76,9 @@ const Options = struct {
     joints: model.Joints = .classic,
     camera: model.Camera = .static,
     finish: model.Finish = .glossy,
+    wireframe: bool = false,
     audio_mode: AudioMode = .silent,
+    beat_clock: ?u16 = null,
     size: ?gl.Size = null,
     preview: ?PreviewOptions = null,
     render: ?RenderOptions = null,
@@ -105,6 +110,23 @@ const Options = struct {
             }
             if (eq(u8, key, "--no-msaa")) {
                 o.msaa = false;
+                continue;
+            }
+            if (eq(u8, key, "--wireframe")) {
+                o.wireframe = true;
+                continue;
+            }
+            if (eq(u8, key, "--beat-clock")) {
+                if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
+                    i += 1;
+                    o.beat_clock = try beat_clock.parsePort(args[i]);
+                } else {
+                    o.beat_clock = beat_clock.default_port;
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, key, "--beat-clock=")) {
+                o.beat_clock = try beat_clock.parsePort(key["--beat-clock=".len..]);
                 continue;
             }
             if (eq(u8, key, "--preview-live")) {
@@ -195,7 +217,7 @@ const Options = struct {
         }
         if (o.live_control and (o.status_fd == null or o.size != null or preview_live or render_size != null)) return error.ConflictingLiveControlOptions;
         if (render_size) |size| {
-            if (capture or o.status_fd != null or o.output != null or o.overlay or o.size != null or preview_live or o.freeze != null or frame_rate_set or preview_fields or (wav != null and test_beat)) return error.ConflictingRenderOptions;
+            if (capture or o.status_fd != null or o.output != null or o.overlay or o.size != null or preview_live or o.freeze != null or frame_rate_set or preview_fields or (wav != null and test_beat) or o.beat_clock != null) return error.ConflictingRenderOptions;
             const fps = stream_fps orelse default_fps;
             if (duration) |d| _ = try RenderOptions.frameCount(d, fps);
             o.render = .{ .size = size, .fps = fps, .wav = wav, .duration = duration, .raw = raw };
@@ -209,7 +231,8 @@ const Options = struct {
             o.preview = preview;
         } else if (preview_fields or (stream_fps != null and o.render == null)) return error.PreviewOptionsRequirePreviewLive;
         if (o.status_fd != null and o.size != null) return error.InvalidStatusFd;
-        if (capture and test_beat) return error.ConflictingAudioOptions;
+        if (o.beat_clock != null and o.size != null) return error.ConflictingBeatClockOptions;
+        if ((capture or o.beat_clock != null) and test_beat) return error.ConflictingAudioOptions;
         if (audio_source != null and !capture) return error.AudioSourceRequiresAudio;
         if (capture and (o.preview != null or o.size != null)) return error.CaptureRequiresWayland;
         if (capture) o.audio_mode = .{ .capture = audio_source orelse .desktop } else if (test_beat) o.audio_mode = .test_beat;
@@ -222,6 +245,7 @@ const Status = struct {
     fd: ?i32,
     signal: i32,
     input: ?*audio.Input = null,
+    clock: ?*beat_clock.Receiver = null,
     controls: ?*control.Session = null,
     last: ?Event = null,
 
@@ -500,6 +524,7 @@ fn wait(display: *wl.Display, status: *Status, timeout: i32) !Wake {
     } ++ status.audioFds() ++ [_]posix.pollfd{
         .{ .fd = -1, .events = 0, .revents = 0 },
         .{ .fd = -1, .events = posix.POLL.OUT, .revents = 0 },
+        .{ .fd = if (status.clock) |clock| clock.fd else -1, .events = posix.POLL.IN, .revents = 0 },
     };
     if (status.controls) |session| {
         const pending = session.pending();
@@ -552,13 +577,23 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
     const seconds = 1.0 / @as(f64, @floatFromInt(opts.fps));
     const growing = opts.freeze == null;
     const beat = opts.audio_mode == .test_beat;
-    const animated = growing or beat;
     var reaction_gen: u64 = 0;
     var deadline: u64 = 0;
     var beat_seconds: f64 = 0;
     while (true) {
         if (display.dispatchPending() != .SUCCESS or env.failed) return error.Dispatch;
-        if (status.input) |input| updateReaction(&sim.reaction, &reaction_gen, input.reaction());
+        var clock_active = false;
+        var clock_growth_boost: f64 = 1.0;
+        if (status.clock) |clock| {
+            const frame = try clock.sample();
+            const live_reaction = if (status.input) |input| input.reaction() else model.Reaction{};
+            updateReaction(&sim.reaction, &reaction_gen, frame.merge(live_reaction));
+            clock_active = frame.active;
+            clock_growth_boost = frame.growthBoost();
+        } else if (status.input) |input| {
+            updateReaction(&sim.reaction, &reaction_gen, input.reaction());
+        }
+        const animated = growing or beat or clock_active;
         const now = timer.read();
         const tick = now >= deadline;
         var active = false;
@@ -584,7 +619,7 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
                     beat_seconds += seconds;
                     updateReaction(&sim.reaction, &reaction_gen, audio.testBeat(beat_seconds));
                 }
-                if (growing) sim.advance(1, seconds, if (status.controls) |session| session.speed else opts.speed);
+                if (growing) sim.advance(clock_growth_boost, seconds, if (status.controls) |session| session.speed else opts.speed);
             }
             active = true;
             if ((o.dirty or tick) and o.needsFrame(growing, reaction_gen)) {
@@ -698,7 +733,7 @@ const PreviewOutput = struct {
     }
 };
 
-fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool, sim: *model.Model, m: *Mesh, signal: i32) !void {
+fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool, clock: ?*beat_clock.Receiver, sim: *model.Model, m: *Mesh, signal: i32) !void {
     var out = try PreviewOutput.init(signal);
     defer out.deinit();
     if (!try out.waitFor(0, 0)) return;
@@ -707,6 +742,7 @@ fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool,
     defer r.deinit();
     var capture = try gl.Capture.init(&r, preview.size);
     defer capture.deinit();
+    if (clock) |receiver| sim.reaction = (try receiver.sample()).merge(.{});
     // Render before writing the header, so a failed EGL attempt won't corrupt stdout.
     var pixels = try capture.read(m, sim);
     const period = std.time.ns_per_s / preview.fps;
@@ -724,8 +760,15 @@ fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool,
         deadline = @max(deadline + period, out.timer.read());
         if (!try out.waitFor(0, deadline)) return;
         frame += 1;
-        if (test_beat) sim.reaction = audio.testBeat(@as(f64, @floatFromInt(frame)) * seconds);
-        sim.advance(default_fps * seconds, seconds, speed);
+        var growth_boost: f64 = 1.0;
+        if (clock) |receiver| {
+            const clock_frame = try receiver.sample();
+            sim.reaction = clock_frame.merge(.{});
+            growth_boost = clock_frame.growthBoost();
+        } else if (test_beat) {
+            sim.reaction = audio.testBeat(@as(f64, @floatFromInt(frame)) * seconds);
+        }
+        sim.advance(default_fps * seconds * growth_boost, seconds, speed);
         pixels = try capture.read(m, sim);
     }
 }
@@ -784,7 +827,7 @@ fn attempt(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
     if (opts.render) |render| {
         try renderFrames(render, opts, sim, m, status.signal);
     } else if (opts.preview) |preview| {
-        try previewLive(preview, opts.msaa, opts.speed, opts.audio_mode == .test_beat, sim, m, status.signal);
+        try previewLive(preview, opts.msaa, opts.speed, opts.audio_mode == .test_beat, status.clock, sim, m, status.signal);
     } else if (opts.size) |size| {
         var r = try gl.Renderer.init(null, opts.msaa);
         defer r.deinit();
@@ -793,10 +836,10 @@ fn attempt(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
         try capture.exportPng(m, sim);
     } else try live(opts, sim, m, status);
 }
-fn run(opts: Options, sim: *model.Model, m: *Mesh, signal: i32, input: ?*audio.Input, comptime start: anytype) !void {
+fn run(opts: Options, sim: *model.Model, m: *Mesh, signal: i32, input: ?*audio.Input, clock: ?*beat_clock.Receiver, comptime start: anytype) !void {
     // Unwind all surfaces before replacing the shared EGL config/context.
     // The model and retained mesh live outside both attempts.
-    var status: Status = .{ .fd = opts.status_fd, .signal = signal, .input = input };
+    var status: Status = .{ .fd = opts.status_fd, .signal = signal, .input = input, .clock = clock };
     var session: control.Session = .{ .speed = opts.speed };
     if (opts.live_control) status.controls = &session;
     start(opts, sim, m, &status) catch |err| {
@@ -859,11 +902,17 @@ pub fn main() !u8 {
     var sim = model.Model.init(opts.seed orelse if (opts.render != null) 0 else std.crypto.random.int(u64), opts.theme, opts.joints, opts.pipe_count);
     sim.camera = opts.camera;
     sim.finish = opts.finish;
+    sim.wireframe = opts.wireframe;
     if (sim.camera == .orbit) sim.phase = 0.52;
     if (opts.audio_mode == .test_beat) sim.reaction = audio.testBeat(0);
     var m: Mesh = .{};
     defer m.deinit(alloc);
     if (opts.freeze) |n| sim.freezeAt(n) else if (opts.size != null) sim.freezeAt(1000);
+    var clock_receiver = if (opts.beat_clock) |port| beat_clock.Receiver.init(port) catch |err| {
+        std.log.err("cannot bind beat clock to 127.0.0.1:{d}: {s}", .{ port, @errorName(err) });
+        return 1;
+    } else null;
+    defer if (clock_receiver) |receiver| receiver.deinit();
     var input: audio.Input = .{};
     defer input.deinit();
     // Start only after an explicit opt-in, and before EGL can start threads.
@@ -871,7 +920,7 @@ pub fn main() !u8 {
         error.Shutdown => return 0,
         else => return err,
     };
-    try run(opts, &sim, &m, signal, if (opts.audio_mode == .capture) &input else null, attempt);
+    try run(opts, &sim, &m, signal, if (opts.audio_mode == .capture) &input else null, if (clock_receiver) |*receiver| receiver else null, attempt);
     return 0;
 }
 test "status fd accepts only nonstandard decimal descriptors in live mode" {
@@ -1012,15 +1061,48 @@ test "MSAA context and surface failures retry once without losing the scene" {
         var sim = model.Model.init(42, .classic, .classic, model.default_pipe_count);
         var m: Mesh = .{};
         defer m.deinit(std.testing.allocator);
-        try run(.{}, &sim, &m, @intCast(i), null, Fake.start);
+        try run(.{}, &sim, &m, @intCast(i), null, null, Fake.start);
         try std.testing.expectEqual(3, sim.cursor);
     }
 }
 
-test "CLI accepts all eight themes" {
-    for ([_][]const u8{ "classic", "jade", "everforest", "cyber", "copper", "mono", "nord", "sunset" }, std.enums.values(model.Theme)) |name, theme| {
+test "CLI accepts all twelve themes" {
+    for ([_][]const u8{ "classic", "jade", "everforest", "cyber", "copper", "mono", "nord", "sunset", "tokyo", "amber", "vapor", "aurora" }, std.enums.values(model.Theme)) |name, theme| {
         try std.testing.expectEqual(theme, (try Options.parse(&.{ "--theme", name })).theme);
     }
+}
+
+test "CLI accepts --wireframe across live, preview, render, and still modes" {
+    try std.testing.expect(!(try Options.parse(&.{})).wireframe);
+    for ([_][]const []const u8{
+        &.{"--wireframe"},
+        &.{ "--wireframe", "--theme", "tokyo", "--joints", "teapot" },
+        &.{ "--preview-live", "--wireframe" },
+        &.{ "--render-frames", "320x180", "--wireframe" },
+        &.{ "--export-still-png", "64", "64", "--wireframe" },
+    }) |args| try std.testing.expect((try Options.parse(args)).wireframe);
+}
+
+test "CLI validates --beat-clock default, explicit ports, bounds, hybrid --audio, and conflicts" {
+    try std.testing.expectEqual(@as(?u16, null), (try Options.parse(&.{})).beat_clock);
+    try std.testing.expectEqual(@as(?u16, beat_clock.default_port), (try Options.parse(&.{"--beat-clock"})).beat_clock);
+    try std.testing.expectEqual(@as(?u16, beat_clock.default_port), (try Options.parse(&.{ "--beat-clock", "--theme", "aurora" })).beat_clock);
+    try std.testing.expectEqual(@as(?u16, 1024), (try Options.parse(&.{ "--beat-clock", "1024" })).beat_clock);
+    try std.testing.expectEqual(@as(?u16, 65535), (try Options.parse(&.{ "--beat-clock", "65535" })).beat_clock);
+    try std.testing.expectEqual(@as(?u16, 41925), (try Options.parse(&.{"--beat-clock=41925"})).beat_clock);
+    const hybrid = try Options.parse(&.{ "--beat-clock", "41930", "--audio", "--audio-source", "desktop" });
+    try std.testing.expect(hybrid.beat_clock == 41930 and hybrid.audio_mode == .capture);
+    const preview_clock = try Options.parse(&.{ "--preview-live", "--beat-clock" });
+    try std.testing.expect(preview_clock.beat_clock == beat_clock.default_port and preview_clock.preview != null and preview_clock.audio_mode == .silent);
+    for ([_][]const u8{ "0", "80", "1023", "65536", "-1", "abc", "", "41920a", "41_920" }) |bad| {
+        try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(&.{ "--beat-clock", bad }));
+    }
+    try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(&.{"--beat-clock="}));
+    try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(&.{"--beat-clock=1023"}));
+    try std.testing.expectError(error.InvalidBeatClockPort, Options.parse(&.{"--beat-clock=65536"}));
+    try std.testing.expectError(error.ConflictingAudioOptions, Options.parse(&.{ "--beat-clock", "--test-beat" }));
+    try std.testing.expectError(error.ConflictingAudioOptions, Options.parse(&.{ "--test-beat", "--beat-clock", "41925" }));
+    try std.testing.expectError(error.ConflictingBeatClockOptions, Options.parse(&.{ "--beat-clock", "--export-still-png", "64", "64" }));
 }
 
 test "CLI defaults to static glossy and accepts every camera and finish in each renderer mode" {
@@ -1145,7 +1227,7 @@ test "offline render rejects live, PNG and preview options in either argument or
     for ([_][]const []const u8{
         &.{"--audio"},                        &.{ "--status-fd", "3" },                       &.{ "--output", "DP-1" }, &.{"--screensaver"},
         &.{ "--export-still-png", "1", "1" }, &.{"--preview-live"},                           &.{ "--freeze-at", "1" }, &.{ "--frame-rate", "30" },
-        &.{ "--frames", "1" },                &.{ "--test-beat", "--audio-wav", "test.wav" },
+        &.{ "--frames", "1" },                &.{ "--test-beat", "--audio-wav", "test.wav" }, &.{"--beat-clock"},       &.{ "--beat-clock", "41925" },
     }) |other| {
         var args: [5][]const u8 = undefined;
         for ([_]bool{ false, true }) |other_first| {

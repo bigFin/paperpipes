@@ -47,9 +47,16 @@ const Style = struct {
     finish: model.Finish,
     speed: f64,
     pipes: u4,
+    wireframe: bool,
 };
 const Command = union(enum) { style: Style, reset: ?u64 };
-const Key = enum { theme, joints, camera, finish, speed, pipes };
+const Key = enum { theme, joints, camera, finish, speed, pipes, wireframe };
+
+fn parseBool(value: []const u8) ?bool {
+    if (eq(u8, value, "on") or eq(u8, value, "true") or eq(u8, value, "1")) return true;
+    if (eq(u8, value, "off") or eq(u8, value, "false") or eq(u8, value, "0")) return false;
+    return null;
+}
 
 fn decimal(text: []const u8) bool {
     if (text.len == 0) return false;
@@ -96,6 +103,7 @@ fn parse(line: Line, current: Style) !Command {
                 style.pipes = std.fmt.parseUnsigned(u4, value, 10) catch return error.InvalidPipeCount;
                 if (style.pipes == 0 or style.pipes > model.max_pipe_count) return error.InvalidPipeCount;
             },
+            .wireframe => style.wireframe = parseBool(value) orelse return error.InvalidWireframe,
         }
     }
     return .{ .style = style };
@@ -144,13 +152,14 @@ pub const Session = struct {
         s.reply_start += n;
     }
     fn command(s: *Session, line: Line, sim: *model.Model, frozen: ?usize) !void {
-        const cmd = try parse(line, .{ .theme = sim.theme, .joints = sim.joints, .camera = sim.camera, .finish = sim.finish, .speed = s.speed, .pipes = sim.pipe_count });
+        const cmd = try parse(line, .{ .theme = sim.theme, .joints = sim.joints, .camera = sim.camera, .finish = sim.finish, .speed = s.speed, .pipes = sim.pipe_count, .wireframe = sim.wireframe });
         switch (cmd) {
             .style => |style| {
                 sim.restyle(style.theme, style.joints, style.pipes);
                 if (sim.camera == .static and style.camera == .orbit) sim.phase = 0.52;
                 sim.camera = style.camera;
                 sim.finish = style.finish;
+                sim.wireframe = style.wireframe;
                 s.speed = style.speed;
             },
             .reset => |seed| {
@@ -194,19 +203,51 @@ pub const Session = struct {
     }
 };
 
-const initial: Style = .{ .theme = .classic, .joints = .classic, .camera = .static, .finish = .glossy, .speed = 1, .pipes = 1 };
+const initial: Style = .{ .theme = .classic, .joints = .classic, .camera = .static, .finish = .glossy, .speed = 1, .pipes = 1, .wireframe = false };
 
 test "STYLE is atomic, accepts all fields and preserves omitted values" {
-    const line: Line = .{ .text = "STYLE -004 theme=sunset camera=orbit finish=metallic speed=2.0 pipes=4 joints=teapot\r" };
+    const line: Line = .{ .text = "STYLE -004 theme=sunset camera=orbit finish=metallic speed=2.0 pipes=4 joints=teapot wireframe=on\r" };
     try std.testing.expectEqualStrings("-004", line.sequence().?);
     const style = (try parse(line, initial)).style;
-    try std.testing.expectEqual(Style{ .theme = .sunset, .joints = .teapot, .camera = .orbit, .finish = .metallic, .speed = 2, .pipes = 4 }, style);
+    try std.testing.expectEqual(Style{ .theme = .sunset, .joints = .teapot, .camera = .orbit, .finish = .metallic, .speed = 2, .pipes = 4, .wireframe = true }, style);
     try std.testing.expectEqual(style, (try parse(.{ .text = "STYLE 2" }, style)).style);
     try std.testing.expectError(error.InvalidSpeed, parse(.{ .text = "STYLE 3 theme=jade speed=99" }, style));
     try std.testing.expectError(error.InvalidSpeed, parse(.{ .text = "STYLE 3 speed=nan" }, style));
     try std.testing.expectError(error.DuplicateKey, parse(.{ .text = "STYLE 3 pipes=1 pipes=2" }, style));
     try std.testing.expectError(error.InvalidPipeCount, parse(.{ .text = "STYLE 3 pipes=9" }, style));
     try std.testing.expectError(error.UnknownKey, parse(.{ .text = "STYLE 3 count=3" }, style));
+}
+
+test "STYLE accepts all twelve themes and wireframe toggles" {
+    for ([_][]const u8{ "tokyo", "amber", "vapor", "aurora" }, [_]model.Theme{ .tokyo, .amber, .vapor, .aurora }) |name, expected| {
+        var buf: [64]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "STYLE 1 theme={s}", .{name});
+        try std.testing.expectEqual(expected, (try parse(.{ .text = cmd }, initial)).style.theme);
+    }
+    for ([_][]const u8{ "on", "true", "1" }) |yes| {
+        var buf: [64]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "STYLE 2 wireframe={s}", .{yes});
+        try std.testing.expect((try parse(.{ .text = cmd }, initial)).style.wireframe);
+    }
+    var enabled = initial;
+    enabled.wireframe = true;
+    for ([_][]const u8{ "off", "false", "0" }) |no| {
+        var buf: [64]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "STYLE 3 wireframe={s}", .{no});
+        try std.testing.expect(!(try parse(.{ .text = cmd }, enabled)).style.wireframe);
+    }
+    for ([_][]const u8{ "yes", "no", "ON", "2", "-1" }) |bad| {
+        var buf: [64]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "STYLE 4 wireframe={s}", .{bad});
+        try std.testing.expectError(error.InvalidWireframe, parse(.{ .text = cmd }, initial));
+    }
+    try std.testing.expectError(error.DuplicateKey, parse(.{ .text = "STYLE 5 wireframe=on wireframe=off" }, initial));
+    var sim = model.Model.init(7, .classic, .classic, 1);
+    var session: Session = .{ .speed = 1 };
+    try session.command(.{ .text = "STYLE 6 theme=aurora wireframe=on" }, &sim, null);
+    try std.testing.expect(sim.theme == .aurora and sim.wireframe);
+    try session.command(.{ .text = "STYLE 7 wireframe=off" }, &sim, null);
+    try std.testing.expect(sim.theme == .aurora and !sim.wireframe);
 }
 
 test "RESET checks seed, arity, encoding and command framing" {

@@ -10,6 +10,10 @@ pub const Theme = enum {
     mono,
     nord,
     sunset,
+    tokyo,
+    amber,
+    vapor,
+    aurora,
 
     fn palette(theme: Theme) []const Material {
         return switch (theme) {
@@ -21,6 +25,10 @@ pub const Theme = enum {
             .mono => &mono,
             .nord => &nord,
             .sunset => &sunset,
+            .tokyo => &tokyo,
+            .amber => &amber,
+            .vapor => &vapor,
+            .aurora => &aurora,
         };
     }
     fn fitting(theme: Theme) ?Material {
@@ -32,6 +40,10 @@ pub const Theme = enum {
             .mono => material(0xBAC7D7, 0.92, 0.21), // polished steel
             .nord => material(0xD8DEE9, 0.75, 0.32), // snow silver
             .sunset => material(0xE8B862, 0.84, 0.38), // brushed gold
+            .tokyo => material(0xC0CAF5, 0.82, 0.26), // moonlit periwinkle silver
+            .amber => material(0xFFE4A3, 0.78, 0.24), // bright phosphor champagne
+            .vapor => material(0xFFF3B0, 0.80, 0.24), // pastel sunset chrome
+            .aurora => material(0xDDF6F0, 0.84, 0.24), // glacial silver
         };
     }
 };
@@ -73,6 +85,24 @@ const nord = [_]Material{
 const sunset = [_]Material{
     material(0xC46650, 0.15, 0.54), material(0xFF917C, 0.20, 0.41),
     material(0xB84C8C, 0.34, 0.43), material(0x572C59, 0.39, 0.52),
+};
+const tokyo = [_]Material{
+    material(0x7AA2F7, 0.32, 0.34), material(0x7DCFFF, 0.42, 0.26),
+    material(0xBB9AF7, 0.36, 0.30), material(0xF7768E, 0.28, 0.35),
+    material(0x4158A6, 0.44, 0.40),
+};
+const amber = [_]Material{
+    material(0xFFB000, 0.48, 0.26), material(0xFFCC4D, 0.54, 0.22),
+    material(0xE07A18, 0.42, 0.36), material(0x9E4B10, 0.58, 0.44),
+};
+const vapor = [_]Material{
+    material(0x01CDFE, 0.38, 0.25), material(0xFF71CE, 0.26, 0.30),
+    material(0xB967FF, 0.34, 0.28), material(0x05FFA1, 0.30, 0.29),
+};
+const aurora = [_]Material{
+    material(0x2EE59D, 0.30, 0.30), material(0x38D9F5, 0.36, 0.28),
+    material(0x8B5CF6, 0.38, 0.34), material(0x1FA68A, 0.26, 0.42),
+    material(0xC084FC, 0.32, 0.31),
 };
 pub const default_pipe_count = 1;
 pub const max_pipe_count = 8;
@@ -135,6 +165,7 @@ pub const Model = struct {
     progress: f64 = 0,
     camera: Camera = .static,
     finish: Finish = .glossy,
+    wireframe: bool = false,
     reaction: Reaction = .{},
     phase: f64 = 0,
 
@@ -407,7 +438,7 @@ test "freeze counts segments, exhausted scene clears and restarts" {
 }
 
 test "all palettes keep the seeded walk and use each color before repeating" {
-    try std.testing.expectEqual(8, std.enums.values(Theme).len);
+    try std.testing.expectEqual(12, std.enums.values(Theme).len);
     const baseline = Model.init(7, .classic, .mixed, 1);
     for (std.enums.values(Theme)) |theme| {
         const sim = Model.init(7, theme, .mixed, 1);

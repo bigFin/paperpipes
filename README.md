@@ -46,14 +46,15 @@ newline-terminated commands (up to 4096 bytes before the newline), and read
 the replies on `--status-fd` alongside the readiness events:
 
 ```text
-STYLE 1 theme=sunset camera=orbit finish=metallic speed=2.0 pipes=4 joints=teapot
+STYLE 1 theme=sunset camera=orbit finish=metallic speed=2.0 pipes=4 joints=teapot wireframe=on
 RESET 2 seed=42
 STYLE 3 speed=99
 ```
 
 The replies are `OK 1`, `OK 2`, and `ERR 3 InvalidSpeed`. Sequence numbers
 are echoed as written. STYLE applies all supplied keys together or none of
-them, and keeps omitted values. It preserves the grown route and changes how
+them, and keeps omitted values. `wireframe` accepts `on|off`, `true|false`, or
+`1|0`. STYLE preserves the grown route and changes how
 unbuilt sections are scheduled. RESET replans with the supplied seed, or the
 current seed if omitted, and honors the configured `--freeze-at`. Neither
 command recreates the Wayland surfaces or restarts audio capture. Close stdin
@@ -75,6 +76,10 @@ line is ignored.
 - `--finish glossy` (default) keeps each theme's original shading. `matte`
   gives the pipes soft ceramic lighting; `metallic` uses sharper reflections
   and more contrast at the edges. Both keep each pipe and fitting's colors.
+- `--wireframe` renders the 3D pipe lattice and Utah Teapots as crisp
+  OpenGL wireframe edges with brightened line shading. It works in live
+  wallpaper/screensaver mode, `--preview-live`, `--render-frames`,
+  `--export-still-png`, and live `STYLE wireframe=on|off` updates.
 - `--pipe-count 1..8` grows up to that many pipes in each batch (default `1`,
   the original sequential growth). Each growth tick adds a starting ball or
   one segment per active pipe. A pipe ends at a dead end or its seeded 110–200
@@ -93,6 +98,10 @@ line is ignored.
   - `mono`: silver, graphite, pearl and obsidian with polished steel fittings.
   - `nord`: frost blue, polar teal, pale ice and slate indigo with snow-silver fittings.
   - `sunset`: terracotta, coral, twilight magenta and deep plum with brushed gold fittings.
+  - `tokyo`: Tokyo Night storm indigo, sky cyan, lavender, rose magenta and midnight indigo with periwinkle-silver fittings.
+  - `amber`: warm CRT P3 amber, phosphor gold, burnt amber and cathode bronze with champagne fittings.
+  - `vapor`: vaporwave aqua, neon pink, synth violet and seafoam mint with pastel sunset-chrome fittings.
+  - `aurora`: northern lights emerald, glacial cyan, polar violet, boreal teal and lilac with glacial-silver fittings.
 - `--freeze-at N` stops at N segments or the end of the first scene, whichever
   comes first. Frozen surfaces redraw only on configuration changes unless
   audio reactivity was explicitly enabled; then only the lighting changes.
@@ -113,11 +122,12 @@ line is ignored.
   --export-still-png 1280 720 > pipes-nord.png
 ```
 
-## Audio reactivity (opt-in)
+## Audio reactivity and beat clock (opt-in)
 
-With neither audio flag, PaperPipes never connects to PipeWire or starts
-audio helpers. `--audio` enables capture in live Wayland mode only and
-requires `wpctl` (WirePlumber) and `pw-record` (PipeWire) on `PATH`.
+With none of `--audio`, `--test-beat`, or `--beat-clock`, PaperPipes never
+connects to PipeWire, opens UDP sockets, or starts audio helpers. `--audio`
+enables capture in live Wayland mode only and requires `wpctl` (WirePlumber)
+and `pw-record` (PipeWire) on `PATH`.
 
 - `--audio` or `--audio --audio-source desktop` listens only to the monitor
   ports of the desktop's default output at startup. It never falls back to
@@ -126,9 +136,24 @@ requires `wpctl` (WirePlumber) and `pw-record` (PipeWire) on `PATH`.
 - `--audio --audio-source mic` explicitly opts into the default input. The
   renderer uses the audio only to compute the lighting and motion levels;
   it does not save or play the samples.
+- `--beat-clock [PORT]` binds a nonblocking IPv4 loopback-only UDP socket on
+  `127.0.0.1:PORT` (default `41920`, valid range `1024..65535`) to receive
+  `PAPERBEAT/1` transport packets without opening PipeWire. It accepts both
+  text (`PAPERBEAT/1 <bpm> <beat_pos> <quantum> <playing:0|1> <ts_ns> [source]`)
+  and single-object JSON (`{"v":1,"bpm":124.0,"beat":64.5,"quantum":4.0,"playing":true,"ts_ns":...,"source":"..."}`)
+  packets up to 256 bytes, validates BPM (`20..300`), quantum (`1..16`), and
+  beat (`>= 0`), drains the full pending UDP queue, and uses kernel receive
+  timestamps (`SO_TIMESTAMPNS`) to reject stale backlogs older than 2 seconds.
+  Small phase drift slews smoothly; seeks and restarts snap immediately. When
+  locked, beat impulses drive pipe growth bursts, lighting pulse, and camera
+  energy; when packets stop for 2 seconds, the envelope fades cleanly to zero
+  over 250 ms so pipes never stick pulsing. It works standalone in Wayland or
+  `--preview-live` mode, merges cleanly with `--audio` in hybrid mode, and is
+  rejected with `--render-frames`, `--export-still-png`, or `--test-beat`.
 - `--test-beat` uses a deterministic 124 BPM envelope, without opening any
   audio device. It works in Wayland mode, still export (sampled near a kick
-  peak), and live preview. It cannot be combined with `--audio`.
+  peak), live preview, and offline render. It cannot be combined with `--audio`
+  or `--beat-clock`.
 
 Kicks briefly brighten the palette colors, and the moving cameras speed up
 slightly with the overall audio level. Unavailable audio leaves the renderer
@@ -154,7 +179,7 @@ Read one ASCII line `paperpipes-live/1 <width> <height> rgba8\n`, then read
 `width * height * 4` bytes at a time. Frames are tightly packed RGBA8 in
 top-to-bottom row order, like a decoded PNG. There are no per-frame headers
 or delimiters. Logs go to stderr. Preview accepts the same theme, joints,
-seed, speed, pipe count, camera, finish, test beat, and MSAA switches as
+seed, speed, pipe count, camera, finish, wireframe, beat clock, test beat, and MSAA switches as
 wallpaper mode, but rejects real audio capture and
 `--status-fd`, `--output`, `--screensaver`, `--export-still-png`, `--freeze-at`,
 and `--frame-rate`. Use `--fps` to set the preview frame rate.
@@ -182,9 +207,9 @@ video; FFmpeg reads and muxes the audio separately:
     -i kick.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest pipes.mp4
 ```
 
-Offline render accepts the scene style, speed, pipe count, and MSAA options,
+Offline render accepts the scene style, wireframe, speed, pipe count, and MSAA options,
 and can use `--test-beat` instead of a WAV. It rejects Wayland capture and
-controls, `--freeze-at`, `--frame-rate`, PNG export, and live preview. Closing
+controls, `--beat-clock`, `--freeze-at`, `--frame-rate`, PNG export, and live preview. Closing
 the consumer or sending SIGPIPE stops the export successfully.
 
 ## Development

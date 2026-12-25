@@ -6,6 +6,7 @@
     uniform vec2 resolution;
     uniform float removal;
     uniform int finishMode;
+    uniform int wireframeMode;
     uniform float uAudioEnergy, uAudioKick;
     out vec4 pixel;
     vec3 ggx(vec3 color, vec3 n, vec3 v, vec3 l, float metal, float rough){
@@ -22,12 +23,13 @@
       return (diffuse+distribution*visibility*fresnel)*nl;
     }
     vec3 pulse(vec3 color, vec3 n, vec3 l){
-      if(uAudioEnergy==0.0 && uAudioKick==0.0) return color;
+      vec3 outColor=wireframeMode!=0 ? mix(color,max(color,base*0.92+vec3(0.08)),0.65) : color;
+      if(uAudioEnergy==0.0 && uAudioKick==0.0) return outColor;
       vec3 v=normalize(eye);
       float streak=0.6+0.4*sin(audioAlong);
       float rim=pow(1.0-max(0.0,dot(n,v)),2.0);
       float shine=pow(max(0.0,dot(n,normalize(l+v))),12.0);
-      return color+base*(uAudioEnergy*0.065+uAudioKick*(0.19+0.13*rim+0.19*shine))*streak;
+      return outColor+base*(uAudioEnergy*0.065+uAudioKick*(0.19+0.13*rim+0.19*shine))*streak;
     }
     void main(){
       if(removal>0.0){
