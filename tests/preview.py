@@ -134,6 +134,44 @@ def test_preview_controls():
     print("9 distinct camera/finish previews: 3 nonblank frames each; all 9 initial frames match their PNG")
 
 
+def test_crystal_glow_parity():
+    w, h, count = 97, 65, 21
+    still = ("--export-still-png", str(w), str(h))
+    style = ("--seed", "7", "--theme", "vapor", "--joints", "crystal", "--camera",
+             "orbit", "--camera-speed", "3.1", "--speed", "1.5", "--pipe-radius", "1.75")
+    for mode in ((), ("--no-msaa", "--wireframe", "--test-beat")):
+        flags = (*style, *mode, "--glow")
+        preview = frames(run("--preview-live", "--width", str(w), "--height", str(h),
+                             "--fps", "25", "--frames", str(count), *flags), w, h, count)
+        offline = run("--render-frames", f"{w}x{h}", "--fps", "25", "--duration", "0.81",
+                      "--raw-rgba", *flags)
+        assert b"".join(preview) == offline, mode  # Fractional growth ticks land on integers at frames 5, 10, …
+        assert min(map(lit_pixels, preview)) > 20 and len(set(preview)) == count
+        assert preview[0] == png_rgba(run(*still, "--freeze-at", "0", *flags))
+        unlit = png_rgba(run(*still, "--freeze-at", "0", *style, *mode))
+        assert lit_pixels(preview[0]) > lit_pixels(unlit), "glow should spread beyond the geometry"
+        print(f"crystal/glow {mode or 'solid MSAA'}: {count} distinct frames match offline byte-for-byte, first matches PNG")
+
+    def scene(joints, radius, theme="vapor", *extra):
+        return png_rgba(run(*still, "--seed", "7", "--freeze-at", "1000", "--no-msaa",
+                            "--theme", theme, "--joints", joints, "--pipe-radius", radius, *extra))
+
+    thin, thick = scene("crystal", "0.5"), scene("crystal", "2")
+    assert lit_pixels(thick) > lit_pixels(thin) and scene("classic", "2") != thick
+    halo_vapor = scene("crystal", "2", "vapor", "--glow")
+    halo_cyber = scene("crystal", "2", "cyber", "--glow")
+    assert lit_pixels(halo_vapor) > lit_pixels(thick) and halo_vapor != halo_cyber
+    print(f"crystal radius endpoints: {lit_pixels(thin)} vs {lit_pixels(thick)} lit pixels; vapor glow: {lit_pixels(halo_vapor)}")
+
+    controls = ("--seed", "7", "--joints", "crystal", "--no-msaa", "--render-frames", f"{w}x{h}",
+                "--fps", "25", "--duration", "0.81", "--raw-rgba")
+    for camera in CAMERAS:
+        slow, fast = (run(*controls, "--camera", camera, "--camera-speed", rate) for rate in ("0.25", "4"))
+        assert slow[:w * h * 4] == fast[:w * h * 4], camera
+        assert (slow == fast) == (camera == "static"), camera
+    print("camera-speed endpoints preserve opening poses and change only moving-camera streams")
+
+
 def test_beat():
     width, height, count = 192, 108, 32
     style = (*SPEC, "--camera", "static", "--finish", "matte")
@@ -239,6 +277,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 2:
         test_baseline(Path(sys.argv[2]).resolve())
     test_preview_controls()
+    test_crystal_glow_parity()
     test_beat()
     test_stream()
     test_orientation_and_pace()

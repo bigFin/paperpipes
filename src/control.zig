@@ -46,11 +46,14 @@ const Style = struct {
     camera: model.Camera,
     finish: model.Finish,
     speed: f64,
+    camera_speed: f64 = model.default_camera_speed,
     pipes: u4,
+    radius: f32 = model.default_pipe_radius,
     wireframe: bool,
+    glow: bool = false,
 };
 const Command = union(enum) { style: Style, reset: ?u64 };
-const Key = enum { theme, joints, camera, finish, speed, pipes, wireframe };
+const Key = enum { theme, joints, camera, finish, speed, @"camera-speed", pipes, radius, wireframe, glow };
 
 fn parseBool(value: []const u8) ?bool {
     if (eq(u8, value, "on") or eq(u8, value, "true") or eq(u8, value, "1")) return true;
@@ -98,12 +101,15 @@ fn parse(line: Line, current: Style) !Command {
                 for (value) |ch| if (std.mem.indexOfScalar(u8, "0123456789.eE+-", ch) == null) return error.InvalidSpeed;
                 style.speed = try model.parseSpeed(value);
             },
+            .@"camera-speed" => style.camera_speed = try model.parseCameraSpeed(value),
             .pipes => {
                 if (!decimal(value)) return error.InvalidPipeCount;
                 style.pipes = std.fmt.parseUnsigned(u4, value, 10) catch return error.InvalidPipeCount;
                 if (style.pipes == 0 or style.pipes > model.max_pipe_count) return error.InvalidPipeCount;
             },
+            .radius => style.radius = try model.parsePipeRadius(value),
             .wireframe => style.wireframe = parseBool(value) orelse return error.InvalidWireframe,
+            .glow => style.glow = parseBool(value) orelse return error.InvalidGlow,
         }
     }
     return .{ .style = style };
@@ -152,14 +158,28 @@ pub const Session = struct {
         s.reply_start += n;
     }
     fn command(s: *Session, line: Line, sim: *model.Model, frozen: ?usize) !void {
-        const cmd = try parse(line, .{ .theme = sim.theme, .joints = sim.joints, .camera = sim.camera, .finish = sim.finish, .speed = s.speed, .pipes = sim.pipe_count, .wireframe = sim.wireframe });
+        const cmd = try parse(line, .{
+            .theme = sim.theme,
+            .joints = sim.joints,
+            .camera = sim.camera,
+            .finish = sim.finish,
+            .speed = s.speed,
+            .camera_speed = sim.camera_speed,
+            .pipes = sim.pipe_count,
+            .radius = sim.pipe_radius,
+            .wireframe = sim.wireframe,
+            .glow = sim.glow,
+        });
         switch (cmd) {
             .style => |style| {
+                sim.setPipeRadius(style.radius);
                 sim.restyle(style.theme, style.joints, style.pipes);
                 if (sim.camera == .static and style.camera == .orbit) sim.phase = 0.52;
                 sim.camera = style.camera;
+                sim.camera_speed = style.camera_speed;
                 sim.finish = style.finish;
                 sim.wireframe = style.wireframe;
+                sim.glow = style.glow;
                 s.speed = style.speed;
             },
             .reset => |seed| {
@@ -268,4 +288,61 @@ test "RESET checks seed, arity, encoding and command framing" {
     try std.testing.expectError(error.LineTooLong, parse(overflow, initial));
     for ("RESET 13") |byte| try std.testing.expect(reader.push(byte) == null);
     try std.testing.expect((try parse(reader.push('\n').?, initial)) == .reset);
+}
+
+test "STYLE parses joints=crystal, radius, camera-speed, and glow atomically and updates live state" {
+    const cmd = "STYLE 42 theme=cyber joints=crystal camera=orbit camera-speed=3.5 radius=1.75 finish=metallic speed=1.25 pipes=6 wireframe=on glow=on";
+    const parsed = (try parse(.{ .text = cmd }, initial)).style;
+    try std.testing.expectEqual(Style{
+        .theme = .cyber,
+        .joints = .crystal,
+        .camera = .orbit,
+        .finish = .metallic,
+        .speed = 1.25,
+        .camera_speed = 3.5,
+        .pipes = 6,
+        .radius = 1.75,
+        .wireframe = true,
+        .glow = true,
+    }, parsed);
+    try std.testing.expectEqual(parsed, (try parse(.{ .text = "STYLE 43" }, parsed)).style);
+
+    for ([_][]const u8{ "on", "true", "1" }) |yes| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "STYLE 1 glow={s}", .{yes});
+        try std.testing.expect((try parse(.{ .text = line }, initial)).style.glow);
+    }
+    for ([_][]const u8{ "off", "false", "0" }) |no| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "STYLE 2 glow={s}", .{no});
+        try std.testing.expect(!(try parse(.{ .text = line }, parsed)).style.glow);
+    }
+    for ([_][]const u8{ "yes", "no", "ON", "2", "-1" }) |bad| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "STYLE 3 glow={s}", .{bad});
+        try std.testing.expectError(error.InvalidGlow, parse(.{ .text = line }, initial));
+    }
+    for ([_][]const u8{ "0.49", "2.01", "nan", "inf", "-1", "1_0" }) |bad| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "STYLE 4 theme=vapor radius={s}", .{bad});
+        try std.testing.expectError(error.InvalidPipeRadius, parse(.{ .text = line }, initial));
+    }
+    for ([_][]const u8{ "0.24", "4.01", "nan", "inf", "0", "1_0" }) |bad| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "STYLE 5 theme=tokyo camera-speed={s}", .{bad});
+        try std.testing.expectError(error.InvalidCameraSpeed, parse(.{ .text = line }, initial));
+    }
+    try std.testing.expectError(error.DuplicateKey, parse(.{ .text = "STYLE 6 glow=on glow=off" }, initial));
+    try std.testing.expectError(error.DuplicateKey, parse(.{ .text = "STYLE 7 radius=0.5 radius=1.5" }, initial));
+    try std.testing.expectError(error.DuplicateKey, parse(.{ .text = "STYLE 8 camera-speed=1.0 camera-speed=2.0" }, initial));
+
+    var sim = model.Model.init(9, .classic, .classic, 1);
+    for (0..15) |_| sim.step();
+    const cursor_before = sim.cursor;
+    var session: Session = .{ .speed = 1 };
+    try session.command(.{ .text = "STYLE 9 theme=vapor joints=crystal radius=1.5 camera=drift camera-speed=2.5 glow=on" }, &sim, null);
+    try std.testing.expect(sim.theme == .vapor and sim.joints == .crystal and sim.pipe_radius == 1.5 and sim.camera == .drift and sim.camera_speed == 2.5 and sim.glow and sim.cursor == cursor_before);
+    const rev_after = sim.geometry_revision;
+    try session.command(.{ .text = "STYLE 10 radius=0.75 glow=off" }, &sim, null);
+    try std.testing.expect(sim.pipe_radius == 0.75 and !sim.glow and sim.geometry_revision > rev_after and sim.cursor == cursor_before);
 }

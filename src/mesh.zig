@@ -38,6 +38,9 @@ const windows = [_]struct { row: usize, col: usize }{
 };
 const teapot_vertices = profile.len * lathe_sides + 2 - windows.len * 3 + (handle_rows + spout_rows) * sweep_sides + 1;
 const teapot_indices = profile.len * lathe_sides * 6 - windows.len * 8 * 6 + (handle_rows + 1 + spout_rows) * sweep_sides * 6 + sweep_sides * 3;
+const crystal_sides = 8;
+const crystal_vertices = crystal_sides * (3 + 4 + 3);
+const crystal_indices = crystal_sides * (3 + 6 + 3);
 
 fn colOffset(col: usize, delta: i32) usize {
     return @intCast(@mod(@as(i32, @intCast(col)) + delta, lathe_sides));
@@ -85,6 +88,10 @@ pub const Mesh = struct {
                     v += teapot_vertices;
                     i += teapot_indices;
                 },
+                .crystal => {
+                    v += crystal_vertices;
+                    i += crystal_indices;
+                },
             }
         }
         return .{ v * @sizeOf(Vertex), i * @sizeOf(u32) };
@@ -101,7 +108,7 @@ pub const Mesh = struct {
             // Reserve the largest possible event (tube plus a teapot) atomically.
             try m.vertices.ensureUnusedCapacity(alloc, 16 + @max(teapot_vertices, 3 * 144 + 2 * 104));
             try m.indices.ensureUnusedCapacity(alloc, 48 + @max(teapot_indices, 3 * 768 + 2 * 576));
-            m.append(sim.events[m.built], sim.fitting());
+            m.append(sim.events[m.built], sim.fitting(), sim.pipe_radius);
         }
         var ranges: [2]Range = undefined;
         for (&ranges, offsets, m.bytes()) |*r, o, b| r.* = .{ .offset = o, .data = b[o..] };
@@ -129,10 +136,10 @@ pub const Mesh = struct {
             m.ring(i, 16, p, .{ 1, 0, 0 }, .{ 0, 0, -1 }, r, (fraction(i, 8) - 0.5) * pi, h);
         }
     }
-    fn pot(m: *Mesh, p: Vec) void {
-        m.sphere(p, 1.55, 0.8);
-        m.sphere(p + Vec{ 0, 1.08, 0 }, 1, 0.28);
-        m.sphere(p + Vec{ 0, 1.43, 0 }, 0.28, 1);
+    fn pot(m: *Mesh, p: Vec, r: f32) void {
+        m.sphere(p, 1.55 * r, 0.8);
+        m.sphere(p + Vec{ 0, 1.08 * r, 0 }, 1 * r, 0.28);
+        m.sphere(p + Vec{ 0, 1.43 * r, 0 }, 0.28 * r, 1);
         for ([_]bool{ true, false }) |handle| {
             for (0..13) |i| {
                 const t = fraction(i, 12);
@@ -140,7 +147,7 @@ pub const Mesh = struct {
                 const q: Vec = if (handle) .{ -1 - 1.3 * @cos(a), 0.85 * @sin(a), 0 } else .{ 1 + 1.6 * t, 1.6 * t * t - 0.35, 0 };
                 const dx = if (handle) 1.3 * @sin(a) else 1.6;
                 const dy = if (handle) 0.85 * @cos(a) else 3.2 * t;
-                m.ring(i, 8, p + q, scale(.{ -dy, dx, 0 }, 1 / @sqrt(dx * dx + dy * dy)), .{ 0, 0, 1 }, if (handle) 0.22 else 0.58 - 0.32 * t, 0, 1);
+                m.ring(i, 8, p + scale(q, r), scale(.{ -dy, dx, 0 }, 1 / @sqrt(dx * dx + dy * dy)), .{ 0, 0, 1 }, (if (handle) 0.22 else 0.58 - 0.32 * t) * r, 0, 1);
             }
         }
     }
@@ -169,7 +176,7 @@ pub const Mesh = struct {
         }
         return ids;
     }
-    fn teapot(m: *Mesh, p: Vec, d: Vec, next: Vec) void {
+    fn teapot(m: *Mesh, p: Vec, d: Vec, next: Vec, r: f32) void {
         const first_vertex = m.vertices.items.len;
         const first_index = m.indices.items.len;
         var rings: [profile.len][lathe_sides]u32 = undefined;
@@ -266,36 +273,83 @@ pub const Mesh = struct {
         const x = unit(d - next);
         const z = cross(x, up);
         for (m.vertices.items[first_vertex..]) |*v| {
-            const pos = v.position;
+            const pos = scale(v.position, r);
             const n = v.normal;
             v.position = p + scale(x, pos[0]) + scale(up, pos[1]) + scale(z, pos[2]);
             v.normal = unit(scale(x, n[0]) + scale(up, n[1]) + scale(z, n[2]));
         }
     }
-    fn append(m: *Mesh, e: model.Event, fitting: ?model.Material) void {
+    fn facetVertex(m: *Mesh, p: Vec, n: Vec) u32 {
+        const id: u32 = @intCast(m.vertices.items.len);
+        m.vertices.appendAssumeCapacity(.{ .position = p, .normal = n, .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness } });
+        return id;
+    }
+    fn facetTri(m: *Mesh, a: Vec, b: Vec, c: Vec) void {
+        const n = unit(cross(b - a, c - a));
+        const base = m.facetVertex(a, n);
+        _ = m.facetVertex(b, n);
+        _ = m.facetVertex(c, n);
+        m.indices.appendSliceAssumeCapacity(&.{ base, base + 1, base + 2 });
+    }
+    fn facetQuad(m: *Mesh, a: Vec, b: Vec, c: Vec, d: Vec) void {
+        const n = unit(cross(b - a, d - a));
+        const base = m.facetVertex(a, n);
+        _ = m.facetVertex(b, n);
+        _ = m.facetVertex(c, n);
+        _ = m.facetVertex(d, n);
+        m.indices.appendSliceAssumeCapacity(&.{ base, base + 1, base + 2, base, base + 2, base + 3 });
+    }
+    // Faceted octahedral jewel oriented to the corner frame: four major points
+    // flare along the unobstructed bisectors while four beveled collar facets
+    // frame the pipe axes and twin spires rise normal to the bend plane.
+    fn crystal(m: *Mesh, p: Vec, d: Vec, next: Vec, r: f32) void {
+        const e1 = unit(d - next);
+        const e2 = unit(d + next);
+        const e3 = cross(e1, e2);
+        const top = p + scale(e3, 1.96 * r);
+        const bottom = p - scale(e3, 1.96 * r);
+        const girdle = 0.34 * r;
+        var upper: [crystal_sides]Vec = undefined;
+        var lower: [crystal_sides]Vec = undefined;
+        for (0..crystal_sides) |k| {
+            const angle = fraction(k, crystal_sides) * 2 * pi;
+            const rad = (if (k % 2 == 0) @as(f32, 1.96) else @as(f32, 1.64)) * r;
+            const rim = scale(e1, rad * @cos(angle)) + scale(e2, rad * @sin(angle));
+            upper[k] = p + rim + scale(e3, girdle);
+            lower[k] = p + rim - scale(e3, girdle);
+        }
+        for (0..crystal_sides) |k| {
+            const next_k = (k + 1) % crystal_sides;
+            m.facetTri(upper[k], upper[next_k], top);
+            m.facetQuad(lower[k], lower[next_k], upper[next_k], upper[k]);
+            m.facetTri(lower[next_k], lower[k], bottom);
+        }
+    }
+    fn append(m: *Mesh, e: model.Event, fitting: ?model.Material, pipe_radius: f32) void {
         m.material = e.material;
         const p = e.corner;
         if (e.kind == .start) {
             m.material = fitting orelse e.material;
-            return m.sphere(p, 1.530734, 1);
+            return m.sphere(p, 1.530734 * pipe_radius, 1);
         }
-        const radius = 1.00001;
+        const radius = 1.00001 * pipe_radius;
         const d = e.dir;
         const u: Vec = if (d[0] == 0) .{ 1, 0, 0 } else .{ 0, 1, 0 };
         const v = cross(d, u);
-        m.ring(0, 8, p - scale(d, if (e.trimmed) 7 - radius else 7), u, v, 1, 0, 1);
-        m.ring(1, 8, p - scale(d, if (e.kind == .elbow) radius else 0), u, v, 1, 0, 1);
+        m.ring(0, 8, p - scale(d, if (e.trimmed) 7 - radius else 7), u, v, pipe_radius, 0, 1);
+        m.ring(1, 8, p - scale(d, if (e.kind == .elbow) radius else 0), u, v, pipe_radius, 0, 1);
         m.material = fitting orelse e.material;
         switch (e.kind) {
             .start => unreachable,
             .tube => {},
-            .end, .ball => m.sphere(p, 1.530734, 1),
-            .pot => m.pot(p),
-            .teapot => m.teapot(p, d, e.next),
+            .end, .ball => m.sphere(p, 1.530734 * pipe_radius, 1),
+            .pot => m.pot(p, pipe_radius),
+            .teapot => m.teapot(p, d, e.next, pipe_radius),
+            .crystal => m.crystal(p, d, e.next, pipe_radius),
             .elbow => for (0..5) |i| {
                 const a = fraction(i, 4) * pi / 2;
                 const radial = scale(e.next, @cos(a)) - scale(d, @sin(a));
-                m.ring(i, 8, p + scale(e.next - radial - d, radius), radial, cross(d, e.next), 1, 0, 1);
+                m.ring(i, 8, p + scale(e.next - radial - d, radius), radial, cross(d, e.next), pipe_radius, 0, 1);
             },
         }
     }
@@ -365,7 +419,7 @@ test "Utah teapot is one closed shell with outward unit normals and elbow cleara
     defer mesh.deinit(alloc);
     try mesh.vertices.ensureUnusedCapacity(alloc, teapot_vertices);
     try mesh.indices.ensureUnusedCapacity(alloc, teapot_indices);
-    mesh.teapot(@splat(0), .{ 1, 0, 0 }, .{ 0, 0, 1 });
+    mesh.teapot(@splat(0), .{ 1, 0, 0 }, .{ 0, 0, 1 }, 1);
     try std.testing.expectEqual(teapot_vertices, mesh.vertices.items.len);
     try std.testing.expectEqual(teapot_indices, mesh.indices.items.len);
     for (mesh.vertices.items) |v| {
@@ -404,4 +458,114 @@ test "Utah teapot is one closed shell with outward unit normals and elbow cleara
     while (values.next()) |value| try std.testing.expectEqual(3, value.*);
     // A connected closed shell with a single handle has Euler characteristic 0.
     try std.testing.expectEqual(teapot_vertices + teapot_indices / 3, edges.count());
+}
+
+test "crystal joint is one closed convex jewel with crisp flat outward normals and pipe clearance" {
+    const alloc = std.testing.allocator;
+    const axes = [_]Vec{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 } };
+    const center: Vec = .{ 7, -14, 21 };
+    for ([_]f32{ 0.5, 1.0, 2.0 }) |r| {
+        for (axes) |d| {
+            for (axes) |next| {
+                if (@reduce(.Add, @abs(d * next)) != 0) continue;
+                var mesh: Mesh = .{ .material = .{ .color = .{ 0.2, 0.9, 1.0 }, .metallic = 0.85, .roughness = 0.2 } };
+                defer mesh.deinit(alloc);
+                try mesh.vertices.ensureUnusedCapacity(alloc, crystal_vertices);
+                try mesh.indices.ensureUnusedCapacity(alloc, crystal_indices);
+                mesh.crystal(center, d, next, r);
+                try std.testing.expectEqual(crystal_vertices, mesh.vertices.items.len);
+                try std.testing.expectEqual(crystal_indices, mesh.indices.items.len);
+                for (mesh.vertices.items) |v| {
+                    const n: Vec = v.normal;
+                    try std.testing.expectApproxEqAbs(@as(f32, 1), @reduce(.Add, n * n), 1e-5);
+                    const rel = @as(Vec, v.position) - center;
+                    const dist = @sqrt(@reduce(.Add, rel * rel));
+                    try std.testing.expect(dist > 1.6 * r and dist < 2.0 * r);
+                }
+                var welded: std.ArrayList(Vec) = .empty;
+                defer welded.deinit(alloc);
+                var edges: std.AutoHashMap([2]u32, u2) = .init(alloc);
+                defer edges.deinit();
+                var volume: f32 = 0;
+                var faces = std.mem.window(u32, mesh.indices.items, 3, 3);
+                while (faces.next()) |tri| {
+                    const a: Vec = @as(Vec, mesh.vertices.items[tri[0]].position) - center;
+                    const b: Vec = @as(Vec, mesh.vertices.items[tri[1]].position) - center;
+                    const c_pos: Vec = @as(Vec, mesh.vertices.items[tri[2]].position) - center;
+                    const face = cross(b - a, c_pos - a);
+                    try std.testing.expect(@reduce(.Add, face * face) > 1e-6);
+                    const face_normal = unit(face);
+                    // Inscribed face distance exceeds pipe radius r so neither tube pokes through.
+                    const plane_dist = @reduce(.Add, a * face_normal);
+                    try std.testing.expect(plane_dist > 1.35 * r);
+                    volume += @reduce(.Add, a * cross(b, c_pos)) / 6;
+                    var welded_tri: [3]u32 = undefined;
+                    for (tri, 0..) |idx, j| {
+                        const vn: Vec = mesh.vertices.items[idx].normal;
+                        // Every vertex on the facet carries the exact flat facet normal.
+                        for (0..3) |axis| try std.testing.expectApproxEqAbs(face_normal[axis], vn[axis], 1e-5);
+                        const pos: Vec = mesh.vertices.items[idx].position;
+                        const wid: u32 = found: {
+                            for (welded.items, 0..) |existing, wi| {
+                                const diff = existing - pos;
+                                if (@reduce(.Add, diff * diff) < 1e-8) break :found @intCast(wi);
+                            }
+                            try welded.append(alloc, pos);
+                            break :found @intCast(welded.items.len - 1);
+                        };
+                        welded_tri[j] = wid;
+                    }
+                    for (0..3) |j| {
+                        const x = welded_tri[j];
+                        const y = welded_tri[(j + 1) % 3];
+                        try std.testing.expect(x != y);
+                        const edge = try edges.getOrPut(.{ @min(x, y), @max(x, y) });
+                        if (!edge.found_existing) edge.value_ptr.* = 0;
+                        const direction: u2 = if (x < y) 1 else 2;
+                        try std.testing.expect(edge.value_ptr.* & direction == 0);
+                        edge.value_ptr.* |= direction;
+                    }
+                }
+                try std.testing.expectEqual(@as(usize, 18), welded.items.len);
+                var values = edges.valueIterator();
+                while (values.next()) |value| try std.testing.expectEqual(3, value.*);
+                // Genus-0 convex polyhedron: V - E + F = 18 - 48 + 32 = 2.
+                try std.testing.expectEqual(@as(usize, 48), edges.count());
+                try std.testing.expect(volume > 10.0 * r * r * r);
+            }
+        }
+    }
+}
+
+test "pipe radius scales mesh geometry and rebuilds cleanly on live radius updates" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(model.Joints)) |style| {
+        var thin_sim = model.Model.init(7, .cyber, style, 2);
+        thin_sim.setPipeRadius(0.5);
+        thin_sim.freezeAt(120);
+        var thick_sim = model.Model.init(7, .cyber, style, 2);
+        thick_sim.setPipeRadius(2.0);
+        thick_sim.freezeAt(120);
+        var thin_mesh: Mesh = .{};
+        defer thin_mesh.deinit(alloc);
+        var thick_mesh: Mesh = .{};
+        defer thick_mesh.deinit(alloc);
+        _ = try thin_mesh.update(alloc, &thin_sim);
+        _ = try thick_mesh.update(alloc, &thick_sim);
+        try std.testing.expectEqual(thin_mesh.vertices.items.len, thick_mesh.vertices.items.len);
+        try std.testing.expectEqualSlices(u32, thin_mesh.indices.items, thick_mesh.indices.items);
+        const start_corner = thin_sim.events[0].corner;
+        const d_thin = @sqrt(@reduce(.Add, (@as(Vec, thin_mesh.vertices.items[0].position) - start_corner) * (@as(Vec, thin_mesh.vertices.items[0].position) - start_corner)));
+        const d_thick = @sqrt(@reduce(.Add, (@as(Vec, thick_mesh.vertices.items[0].position) - start_corner) * (@as(Vec, thick_mesh.vertices.items[0].position) - start_corner)));
+        try std.testing.expectApproxEqAbs(d_thin * 4.0, d_thick, 1e-4);
+
+        const rev_before = thin_sim.geometry_revision;
+        thin_sim.setPipeRadius(0.5);
+        try std.testing.expectEqual(rev_before, thin_sim.geometry_revision);
+        thin_sim.setPipeRadius(2.0);
+        try std.testing.expect(thin_sim.geometry_revision != rev_before);
+        const rebuilt = try thin_mesh.update(alloc, &thin_sim);
+        try std.testing.expectEqual(@as(usize, 0), rebuilt[0].offset);
+        try std.testing.expectEqualSlices(u8, thick_mesh.bytes()[0], thin_mesh.bytes()[0]);
+    }
 }

@@ -47,7 +47,7 @@ pub const Theme = enum {
         };
     }
 };
-pub const Joints = enum { classic, mixed, teapot };
+pub const Joints = enum { classic, mixed, teapot, crystal };
 pub const Camera = enum { static, orbit, drift };
 pub const Finish = enum(i32) { glossy = 0, matte = 1, metallic = 2 };
 pub const Reaction = struct { energy: f32 = 0, kick: f32 = 0 };
@@ -106,9 +106,32 @@ const aurora = [_]Material{
 };
 pub const default_pipe_count = 1;
 pub const max_pipe_count = 8;
+pub const default_pipe_radius: f32 = 1.0;
+pub const min_pipe_radius = 0.5;
+pub const max_pipe_radius = 2.0;
+pub const default_camera_speed: f64 = 1.0;
+pub const min_camera_speed = 0.25;
+pub const max_camera_speed = 4.0;
+fn validFloatChars(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |ch| if (std.mem.indexOfScalar(u8, "0123456789.eE+-", ch) == null) return false;
+    return true;
+}
 pub fn parseSpeed(value: []const u8) !f64 {
     const speed = std.fmt.parseFloat(f64, value) catch return error.InvalidSpeed;
     if (!std.math.isFinite(speed) or speed < 0.25 or speed > 4.0) return error.InvalidSpeed;
+    return speed;
+}
+pub fn parsePipeRadius(value: []const u8) !f32 {
+    if (!validFloatChars(value)) return error.InvalidPipeRadius;
+    const radius = std.fmt.parseFloat(f64, value) catch return error.InvalidPipeRadius;
+    if (!std.math.isFinite(radius) or radius < min_pipe_radius or radius > max_pipe_radius) return error.InvalidPipeRadius;
+    return @floatCast(radius);
+}
+pub fn parseCameraSpeed(value: []const u8) !f64 {
+    if (!validFloatChars(value)) return error.InvalidCameraSpeed;
+    const speed = std.fmt.parseFloat(f64, value) catch return error.InvalidCameraSpeed;
+    if (!std.math.isFinite(speed) or speed < min_camera_speed or speed > max_camera_speed) return error.InvalidCameraSpeed;
     return speed;
 }
 const max_segments = 200;
@@ -143,7 +166,7 @@ const Stream = struct {
     }
 };
 pub const Event = struct {
-    kind: enum { start, tube, elbow, ball, pot, end, teapot },
+    kind: enum { start, tube, elbow, ball, pot, end, teapot, crystal },
     corner: Vec,
     material: Material,
     dir: Vec = @splat(0),
@@ -163,9 +186,12 @@ pub const Model = struct {
     scene: u64 = 0,
     geometry_revision: u64 = 0,
     progress: f64 = 0,
+    pipe_radius: f32 = default_pipe_radius,
+    camera_speed: f64 = default_camera_speed,
     camera: Camera = .static,
     finish: Finish = .glossy,
     wireframe: bool = false,
+    glow: bool = false,
     reaction: Reaction = .{},
     phase: f64 = 0,
 
@@ -178,6 +204,13 @@ pub const Model = struct {
 
     pub fn fitting(m: *const Model) ?Material {
         return m.theme.fitting();
+    }
+
+    pub fn setPipeRadius(m: *Model, radius: f32) void {
+        std.debug.assert(std.math.isFinite(radius) and radius >= min_pipe_radius and radius <= max_pipe_radius);
+        if (m.pipe_radius == radius) return;
+        m.pipe_radius = radius;
+        m.geometry_revision +%= 1;
     }
 
     pub fn restyle(m: *Model, theme: Theme, joints: Joints, pipes: u4) void {
@@ -311,6 +344,7 @@ pub const Model = struct {
                     e.trimmed = m.events[m.len - 1].kind == .elbow;
                     e.kind = if (next == null) .end else if (next == prior) .tube else turn: {
                         e.next = @floatFromInt(directions[next.?]);
+                        if (m.joints == .crystal) break :turn .crystal;
                         const r = if (m.joints != .classic) joint.pick(100) else 100;
                         break :turn if (r == 0 and m.joints == .mixed) .pot else if (r < 25) .ball else if (m.joints == .teapot and teapots.pick(100) < 14) .teapot else .elbow;
                     };
@@ -366,7 +400,7 @@ pub const Model = struct {
             .drift => 24,
         };
         const momentum = 1 + 0.23 * @as(f64, m.reaction.energy);
-        m.phase = @mod(m.phase + seconds * speed * momentum * (2 * std.math.pi / period), 2 * std.math.pi);
+        m.phase = @mod(m.phase + seconds * speed * m.camera_speed * momentum * (2 * std.math.pi / period), 2 * std.math.pi);
     }
     pub fn advance(m: *Model, ticks: f64, seconds: f64, speed: f64) void {
         m.advanceCamera(seconds, speed);
@@ -593,4 +627,62 @@ test "restyling keeps grown cells through consecutive updates and reset keeps au
 
 fn scaleDir(d: Vec) Vec {
     return d * @as(Vec, @splat(7));
+}
+
+test "crystal joints preserve seeded route and place crystals at every pipe corner" {
+    for ([_]u64{ 2, 7, 42, 203 }) |seed| {
+        const classic_sim = Model.init(seed, .aurora, .classic, 2);
+        const crystal_sim = Model.init(seed, .aurora, .crystal, 2);
+        try std.testing.expectEqual(classic_sim.len, crystal_sim.len);
+        var crystals: usize = 0;
+        for (classic_sim.events[0..classic_sim.len], crystal_sim.events[0..crystal_sim.len]) |a, b| {
+            try std.testing.expectEqual(a.corner, b.corner);
+            try std.testing.expectEqual(a.material, b.material);
+            try std.testing.expect(!b.trimmed);
+            if (a.kind == .elbow) {
+                try std.testing.expectEqual(.crystal, b.kind);
+                crystals += 1;
+            } else {
+                try std.testing.expectEqual(a.kind, b.kind);
+            }
+        }
+        try std.testing.expect(crystals > 100);
+    }
+}
+
+test "camera speed scales orbit and drift independently of pipe growth" {
+    for ([_]Camera{ .orbit, .drift }) |cam| {
+        var slow = Model.init(19, .tokyo, .crystal, 2);
+        slow.camera = cam;
+        slow.camera_speed = 0.25;
+        var base = slow;
+        base.camera_speed = 1.0;
+        var fast = slow;
+        fast.camera_speed = 4.0;
+        const dt = 1.0 / 30.0;
+        for (0..12) |_| {
+            slow.advance(1, dt, 1.5);
+            base.advance(1, dt, 1.5);
+            fast.advance(1, dt, 1.5);
+        }
+        try std.testing.expectEqual(base.cursor, slow.cursor);
+        try std.testing.expectEqual(base.cursor, fast.cursor);
+        try std.testing.expectApproxEqAbs(base.phase, slow.phase * 4.0, 1e-12);
+        try std.testing.expectApproxEqAbs(base.phase * 4.0, fast.phase, 1e-12);
+    }
+}
+
+test "parsePipeRadius and parseCameraSpeed enforce strict bounds and reject NaN and Inf" {
+    try std.testing.expectEqual(@as(f32, 0.5), try parsePipeRadius("0.5"));
+    try std.testing.expectEqual(@as(f32, 1.0), try parsePipeRadius("1.0"));
+    try std.testing.expectEqual(@as(f32, 2.0), try parsePipeRadius("2.0"));
+    for ([_][]const u8{ "", "0.499999", "2.000001", "0", "-1", "nan", "NaN", "inf", "-inf", "+inf", "1e999", "1_0", "0x1p0", "abc" }) |bad| {
+        try std.testing.expectError(error.InvalidPipeRadius, parsePipeRadius(bad));
+    }
+    try std.testing.expectEqual(@as(f64, 0.25), try parseCameraSpeed("0.25"));
+    try std.testing.expectEqual(@as(f64, 1.0), try parseCameraSpeed("1.0"));
+    try std.testing.expectEqual(@as(f64, 4.0), try parseCameraSpeed("4.0"));
+    for ([_][]const u8{ "", "0.249999", "4.000001", "0", "-0.5", "nan", "NaN", "inf", "-inf", "+inf", "1e999", "1_0", "0x1p0", "abc" }) |bad| {
+        try std.testing.expectError(error.InvalidCameraSpeed, parseCameraSpeed(bad));
+    }
 }

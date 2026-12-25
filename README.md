@@ -46,15 +46,18 @@ newline-terminated commands (up to 4096 bytes before the newline), and read
 the replies on `--status-fd` alongside the readiness events:
 
 ```text
-STYLE 1 theme=sunset camera=orbit finish=metallic speed=2.0 pipes=4 joints=teapot wireframe=on
+STYLE 1 theme=sunset camera=orbit camera-speed=1.5 finish=metallic speed=2.0 pipes=4 radius=1.25 joints=crystal wireframe=on glow=on
 RESET 2 seed=42
 STYLE 3 speed=99
 ```
 
 The replies are `OK 1`, `OK 2`, and `ERR 3 InvalidSpeed`. Sequence numbers
 are echoed as written. STYLE applies all supplied keys together or none of
-them, and keeps omitted values. `wireframe` accepts `on|off`, `true|false`, or
-`1|0`. STYLE preserves the grown route and changes how
+them, and keeps omitted values (`theme`, `joints`, `camera`, `camera-speed`,
+`finish`, `speed`, `pipes`, `radius`, `wireframe`, `glow`). `wireframe` and
+`glow` accept `on|off`, `true|false`, or `1|0`; `radius` accepts `0.5..2.0`;
+`camera-speed` accepts `0.25..4.0`. STYLE preserves the grown route. Changes to
+`joints` and `radius` update the visible geometry, while `pipes` changes how
 unbuilt sections are scheduled. RESET replans with the supplied seed, or the
 current seed if omitted, and honors the configured `--freeze-at`. Neither
 command recreates the Wayland surfaces or restarts audio capture. Close stdin
@@ -68,6 +71,10 @@ line is ignored.
 - `--seed U64` selects a repeatable route. Without it the engine picks a random seed.
 - `--frame-rate FPS` caps Wayland playback at 1–1000 frames per second (default 30).
 - `--speed 0.25..4.0` scales growth and camera motion (default `1.0`).
+- `--camera-speed 0.25..4.0` scales `orbit` and `drift` camera motion
+  independently of pipe growth (default `1.0`, multiplying `--speed`).
+- `--pipe-radius 0.5..2.0` scales pipe, joint, and ornament thickness without
+  changing the seeded walk or framing (default `1.0`).
 - `--camera static` keeps the original fixed perspective and is the default
   in all modes. Choose `orbit` for a slow turntable around the lattice
   (80 seconds per turn at normal speed), or `drift` for a gentle 24-second
@@ -76,10 +83,15 @@ line is ignored.
 - `--finish glossy` (default) keeps each theme's original shading. `matte`
   gives the pipes soft ceramic lighting; `metallic` uses sharper reflections
   and more contrast at the edges. Both keep each pipe and fitting's colors.
-- `--wireframe` renders the 3D pipe lattice and Utah Teapots as crisp
+- `--wireframe` renders the 3D pipe lattice, crystal joints, and Utah Teapots as crisp
   OpenGL wireframe edges with brightened line shading. It works in live
   wallpaper/screensaver mode, `--preview-live`, `--render-frames`,
   `--export-still-png`, and live `STYLE wireframe=on|off` updates.
+- `--glow` lights the edges facing away from the camera in the scene's palette
+  and spreads that light into a soft halo. It's off by default and skips the
+  extra render passes when disabled. It works across
+  solid and `--wireframe` modes, all playback/export targets, and live
+  `STYLE glow=on|off` updates.
 - `--pipe-count 1..8` grows up to that many pipes in each batch (default `1`,
   the original sequential growth). Each growth tick adds a starting ball or
   one segment per active pipe. A pipe ends at a dead end or its seeded 110–200
@@ -88,7 +100,9 @@ line is ignored.
   changes the order of growth, not the seeded routes.
 - `--joints classic` uses toroidal turns. `mixed` substitutes balls and occasional
   legacy teapots. `teapot` keeps the varied elbows and balls and replaces about
-  14% of the remaining elbows with the Utah Teapot. `--theme` changes colors and finishes without changing
+  14% of the remaining elbows with the Utah Teapot. `crystal` places faceted
+  jewel joints with flat faces and sharp highlights
+  at every pipe corner. `--theme` changes colors and finishes without changing
   the walk:
   - `classic` (default): Windows 95 colors and the original lighting.
   - `jade`: Osaka Jade colors and the original lighting.
@@ -179,8 +193,8 @@ Read one ASCII line `paperpipes-live/1 <width> <height> rgba8\n`, then read
 `width * height * 4` bytes at a time. Frames are tightly packed RGBA8 in
 top-to-bottom row order, like a decoded PNG. There are no per-frame headers
 or delimiters. Logs go to stderr. Preview accepts the same theme, joints,
-seed, speed, pipe count, camera, finish, wireframe, beat clock, test beat, and MSAA switches as
-wallpaper mode, but rejects real audio capture and
+seed, speed, camera speed, pipe radius, pipe count, camera, finish, wireframe,
+glow, beat clock, test beat, and MSAA switches as wallpaper mode, but rejects real audio capture and
 `--status-fd`, `--output`, `--screensaver`, `--export-still-png`, `--freeze-at`,
 and `--frame-rate`. Use `--fps` to set the preview frame rate.
 
@@ -207,10 +221,16 @@ video; FFmpeg reads and muxes the audio separately:
     -i kick.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest pipes.mp4
 ```
 
-Offline render accepts the scene style, wireframe, speed, pipe count, and MSAA options,
+Offline render accepts the scene style, wireframe, glow, speed, camera speed,
+pipe radius, pipe count, and MSAA options,
 and can use `--test-beat` instead of a WAV. It rejects Wayland capture and
 controls, `--beat-clock`, `--freeze-at`, `--frame-rate`, PNG export, and live preview. Closing
 the consumer or sending SIGPIPE stops the export successfully.
+
+With the same explicit seed, dimensions, FPS, style, and silent or `--test-beat`
+input, preview and offline rendering produce the same frames on the same GL
+driver. The first frame matches a PNG exported with `--freeze-at 0` and the
+same scene options.
 
 ## Development
 
@@ -221,7 +241,7 @@ nix build . -L
 # After nix build, with ImageMagick 7 and a working EGL driver:
 bash tests/stills.sh ./result/bin/paperpipes
 python3 tests/preview.py ./result/bin/paperpipes
-# Requires sway, swaymsg, dbus-run-session and Python 3
+# Requires sway, swaymsg, grim, dbus-run-session and Python 3
 dbus-run-session -- python3 tests/status.py ./result/bin/paperpipes
 # Additionally requires PipeWire tools, WirePlumber, strace and grim
 dbus-run-session -- python3 tests/verify-pipewire.py ./result/bin/paperpipes

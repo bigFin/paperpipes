@@ -78,6 +78,67 @@ def client(*args, disconnect=False, full=False):
             assert child.wait(timeout=5) == 0
 
 
+def live_style():
+    read, write = os.pipe()
+    with os.fdopen(read, "rb", buffering=0) as status:
+        with process(sys.argv[1], "--status-fd", str(write), "--live-control", "--seed", "7",
+                     "--freeze-at", "250", pass_fds=(write,), stdin=sp.PIPE) as child:
+            os.close(write)
+
+            def expect(reply):
+                assert select.select([status], [], [], 10)[0], reply
+                got = status.readline()
+                assert got == reply + b"\n", (got, reply)
+
+            def send(cmd, reply):
+                child.stdin.write(cmd + b"\n")
+                child.stdin.flush()
+                expect(reply)
+
+            def snap(name):
+                return sp.check_output(["grim", "-t", "ppm", "-o", name, "-"], timeout=5)
+
+            def await_frame(name, predicate):
+                deadline = time.monotonic() + 5
+                while True:
+                    frame = snap(name)
+                    magic, dimensions, maximum, pixels = frame.split(b"\n", 3)
+                    assert magic == b"P6" and maximum == b"255", frame[:32]
+                    assert dimensions == sizes[name]
+                    if any(pixels) and predicate(frame):
+                        return frame
+                    assert child.poll() is None and time.monotonic() < deadline, name
+                    time.sleep(0.03)
+
+            a, b = "HEADLESS-1", "HEADLESS-2"
+            sizes = {a: b"640 360", b: b"511 287"}
+            expect(b"READY")
+            original = {name: await_frame(name, lambda _: True) for name in (a, b)}
+            send(b"STYLE 01 joints=crystal", b"OK 01")
+            crystal = {name: await_frame(name, lambda f: f != original[name]) for name in (a, b)}
+            send(b"STYLE 2 radius=1.75 camera-speed=4", b"OK 2")
+            thick = {name: await_frame(name, lambda f: f != crystal[name]) for name in (a, b)}
+            send(b"STYLE 3 glow=on", b"OK 3")
+            lit = {name: await_frame(name, lambda f: f != thick[name]) for name in (a, b)}
+            send(b"STYLE 4 radius=0.5 joints=classic glow=maybe", b"ERR 4 InvalidGlow")
+            assert all(snap(name) == lit[name] for name in (a, b)), "rejected STYLE changed the scene"
+            send(b"STYLE 5 glow=off", b"OK 5")
+            for name in (a, b):
+                await_frame(name, lambda f: f == thick[name])
+            send(b"STYLE 6 glow=on", b"OK 6")
+            for name in (a, b):
+                await_frame(name, lambda f: f == lit[name])
+            output(b, "disable")
+            output(b, "enable")
+            await_frame(b, lambda f: f == lit[b])
+            send(b"STYLE 7 joints=classic radius=1 camera-speed=1 glow=off", b"OK 7")
+            for name in (a, b):
+                await_frame(name, lambda f: f == original[name])
+            child.stdin.close()
+            assert child.wait(timeout=5) == 0
+            print("live STYLE: crystal, radius, glow off/on, invalid STYLE, output reconnect and exact visual restore on two outputs", flush=True)
+
+
 signal.signal(signal.SIGTERM, interrupt)
 with tempfile.TemporaryDirectory() as root:
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "I3SOCK"):
@@ -87,7 +148,8 @@ with tempfile.TemporaryDirectory() as root:
                       WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="2",
                       WLR_RENDERER="pixman", LIBGL_ALWAYS_SOFTWARE="1")
     config = Path(root, "config")
-    config.write_text("xwayland disable\noutput * mode 640x360\n")
+    config.write_text("xwayland disable\noutput HEADLESS-1 mode --custom 640x360\n"
+                      "output HEADLESS-2 mode --custom 511x287\n")
     with process("sway", "-c", str(config)) as sway:
         deadline = time.monotonic() + 10
         while True:
@@ -123,3 +185,4 @@ with tempfile.TemporaryDirectory() as root:
             time.sleep(0.5)
         with client("--output", "MISSING-1", full=True):
             time.sleep(0.5)
+        live_style()

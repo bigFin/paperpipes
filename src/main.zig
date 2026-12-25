@@ -22,10 +22,10 @@ const usage =
     \\paperpipes --export-still-png WIDTH HEIGHT > still.png
     \\paperpipes --preview-live [--width PX] [--height PX] [--fps 1..60] [--frames N]
     \\paperpipes --render-frames WxH [--fps 1..240] [--audio-wav PATH] [--duration SECONDS] [--raw-rgba]
-    \\  [--seed U64] [--joints classic|mixed|teapot]
+    \\  [--seed U64] [--joints classic|mixed|teapot|crystal]
     \\  [--theme classic|jade|everforest|cyber|copper|mono|nord|sunset|tokyo|amber|vapor|aurora]
-    \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic] [--wireframe]
-    \\  [--speed 0.25..4.0] [--pipe-count 1..8] [--no-msaa]
+    \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic] [--wireframe] [--glow]
+    \\  [--speed 0.25..4.0] [--camera-speed 0.25..4.0] [--pipe-radius 0.5..2.0] [--pipe-count 1..8] [--no-msaa]
     \\  [--freeze-at N] (wallpaper or still only)
     \\  [--audio [--audio-source desktop|mic] | --test-beat] (capture is Wayland only)
     \\  [--beat-clock [PORT]] (loopback UDP PAPERBEAT/1, default 41920; merges with --audio)
@@ -77,12 +77,15 @@ const Options = struct {
     camera: model.Camera = .static,
     finish: model.Finish = .glossy,
     wireframe: bool = false,
+    glow: bool = false,
     audio_mode: AudioMode = .silent,
     beat_clock: ?u16 = null,
     size: ?gl.Size = null,
     preview: ?PreviewOptions = null,
     render: ?RenderOptions = null,
     speed: f64 = 1.0,
+    camera_speed: f64 = model.default_camera_speed,
+    pipe_radius: f32 = model.default_pipe_radius,
     pipe_count: u4 = model.default_pipe_count,
     msaa: bool = true,
 
@@ -114,6 +117,10 @@ const Options = struct {
             }
             if (eq(u8, key, "--wireframe")) {
                 o.wireframe = true;
+                continue;
+            }
+            if (eq(u8, key, "--glow")) {
+                o.glow = true;
                 continue;
             }
             if (eq(u8, key, "--beat-clock")) {
@@ -181,6 +188,10 @@ const Options = struct {
                 audio_source = std.meta.stringToEnum(audio.Source, value) orelse return error.InvalidAudioSource;
             } else if (eq(u8, key, "--speed")) {
                 o.speed = try model.parseSpeed(value);
+            } else if (eq(u8, key, "--camera-speed")) {
+                o.camera_speed = try model.parseCameraSpeed(value);
+            } else if (eq(u8, key, "--pipe-radius")) {
+                o.pipe_radius = try model.parsePipeRadius(value);
             } else if (eq(u8, key, "--pipe-count")) {
                 o.pipe_count = try positive(u4, value, model.max_pipe_count, error.InvalidPipeCount);
             } else if (eq(u8, key, "--width")) {
@@ -733,6 +744,18 @@ const PreviewOutput = struct {
     }
 };
 
+const CaptureTimeline = struct {
+    steps: u64 = 0,
+
+    fn advance(t: *CaptureTimeline, sim: *model.Model, frame: u64, fps: f64, speed: f64) void {
+        sim.advanceCamera(1 / fps, speed);
+        // Both capture modes use the absolute frame timestamp. Accumulating
+        // fractional ticks can miss a step when the total is just below an integer.
+        const next: u64 = @intFromFloat(@as(f64, @floatFromInt(frame * default_fps)) * speed / fps);
+        while (t.steps < next) : (t.steps += 1) sim.step();
+    }
+};
+
 fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool, clock: ?*beat_clock.Receiver, sim: *model.Model, m: *Mesh, signal: i32) !void {
     var out = try PreviewOutput.init(signal);
     defer out.deinit();
@@ -746,12 +769,14 @@ fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool,
     // Render before writing the header, so a failed EGL attempt won't corrupt stdout.
     var pixels = try capture.read(m, sim);
     const period = std.time.ns_per_s / preview.fps;
-    const seconds = 1.0 / @as(f64, @floatFromInt(preview.fps));
+    const fps: f64 = @floatFromInt(preview.fps);
+    const seconds = 1.0 / fps;
     var deadline = out.timer.read();
     var header: [64]u8 = undefined;
     if (!try out.write(try std.fmt.bufPrint(&header, "paperpipes-live/1 {d} {d} rgba8\n", .{ preview.size.w, preview.size.h }))) return;
     var remaining = preview.frames;
     var frame: u64 = 0;
+    var timeline: CaptureTimeline = .{};
     while (try out.write(pixels)) {
         if (remaining) |left| {
             if (left == 1) return;
@@ -760,15 +785,14 @@ fn previewLive(preview: PreviewOptions, msaa: bool, speed: f64, test_beat: bool,
         deadline = @max(deadline + period, out.timer.read());
         if (!try out.waitFor(0, deadline)) return;
         frame += 1;
-        var growth_boost: f64 = 1.0;
         if (clock) |receiver| {
             const clock_frame = try receiver.sample();
             sim.reaction = clock_frame.merge(.{});
-            growth_boost = clock_frame.growthBoost();
-        } else if (test_beat) {
-            sim.reaction = audio.testBeat(@as(f64, @floatFromInt(frame)) * seconds);
+            sim.advance(default_fps * seconds * clock_frame.growthBoost(), seconds, speed);
+        } else {
+            if (test_beat) sim.reaction = audio.testBeat(@as(f64, @floatFromInt(frame)) / fps);
+            timeline.advance(sim, frame, fps, speed);
         }
-        sim.advance(default_fps * seconds * growth_boost, seconds, speed);
         pixels = try capture.read(m, sim);
     }
 }
@@ -797,7 +821,7 @@ fn renderFrames(render: RenderOptions, opts: Options, sim: *model.Model, m: *Mes
     var capture = try gl.Capture.init(&r, render.size);
     defer capture.deinit();
     const fps: f64 = @floatFromInt(render.fps);
-    var steps: u64 = 0;
+    var timeline: CaptureTimeline = .{};
     for (0..total) |frame| {
         if (!try out.waitFor(0, 0)) return;
         const seconds = @as(f64, @floatFromInt(frame)) / fps;
@@ -806,13 +830,7 @@ fn renderFrames(render: RenderOptions, opts: Options, sim: *model.Model, m: *Mes
         } else if (opts.audio_mode == .test_beat) {
             sim.reaction = audio.testBeat(seconds);
         }
-        if (frame != 0) {
-            sim.advanceCamera(1 / fps, opts.speed);
-            // Derive the number of growth steps from the absolute frame
-            // timestamp, rather than accumulating floating-point ticks.
-            const next: u64 = @intFromFloat(@as(f64, @floatFromInt(@as(u64, frame) * default_fps)) * opts.speed / fps);
-            while (steps < next) : (steps += 1) sim.step();
-        }
+        if (frame != 0) timeline.advance(sim, frame, fps, opts.speed);
         const pixels = try capture.read(m, sim);
         if (frame == 0 and !render.raw) {
             var buf: [96]u8 = undefined;
@@ -900,9 +918,12 @@ pub fn main() !u8 {
     }
     defer if (signal >= 0) posix.close(signal);
     var sim = model.Model.init(opts.seed orelse if (opts.render != null) 0 else std.crypto.random.int(u64), opts.theme, opts.joints, opts.pipe_count);
+    sim.setPipeRadius(opts.pipe_radius);
     sim.camera = opts.camera;
+    sim.camera_speed = opts.camera_speed;
     sim.finish = opts.finish;
     sim.wireframe = opts.wireframe;
+    sim.glow = opts.glow;
     if (sim.camera == .orbit) sim.phase = 0.52;
     if (opts.audio_mode == .test_beat) sim.reaction = audio.testBeat(0);
     var m: Mesh = .{};
@@ -1238,4 +1259,29 @@ test "offline render rejects live, PNG and preview options in either argument or
             try std.testing.expectError(error.ConflictingRenderOptions, Options.parse(args[0 .. first.len + second.len]));
         }
     }
+}
+
+test "CLI validates --joints crystal, --pipe-radius, --camera-speed, and --glow across all modes" {
+    const defaults = try Options.parse(&.{});
+    try std.testing.expect(defaults.joints == .classic and defaults.pipe_radius == 1.0 and defaults.camera_speed == 1.0 and !defaults.glow);
+
+    for ([_][]const []const u8{
+        &.{ "--joints", "crystal", "--pipe-radius", "0.5", "--camera-speed", "0.25", "--glow" },
+        &.{ "--status-fd", "3", "--live-control", "--joints", "crystal", "--pipe-radius", "2.0", "--camera-speed", "4.0", "--glow" },
+        &.{ "--preview-live", "--joints", "crystal", "--pipe-radius", "1.5", "--camera-speed", "2.5", "--glow", "--wireframe" },
+        &.{ "--render-frames", "320x180", "--joints", "crystal", "--pipe-radius", "0.75", "--camera-speed", "3.0", "--glow" },
+        &.{ "--export-still-png", "64", "64", "--joints", "crystal", "--pipe-radius", "1.25", "--camera-speed", "0.5", "--glow" },
+    }) |args| {
+        const o = try Options.parse(args);
+        try std.testing.expect(o.joints == .crystal and o.glow);
+        try std.testing.expect(o.pipe_radius >= 0.5 and o.pipe_radius <= 2.0);
+        try std.testing.expect(o.camera_speed >= 0.25 and o.camera_speed <= 4.0);
+    }
+
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{"--pipe-radius"}));
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{"--camera-speed"}));
+    for ([_][]const u8{ "0.49", "2.01", "0", "-1", "nan", "inf", "-inf", "1e999", "1_0", "hi", "" }) |bad|
+        try std.testing.expectError(error.InvalidPipeRadius, Options.parse(&.{ "--pipe-radius", bad }));
+    for ([_][]const u8{ "0.24", "4.01", "0", "-0.5", "nan", "inf", "-inf", "1e999", "1_0", "hi", "" }) |bad|
+        try std.testing.expectError(error.InvalidCameraSpeed, Options.parse(&.{ "--camera-speed", bad }));
 }
