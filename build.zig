@@ -6,6 +6,7 @@ const Scanner = @import("zig-wayland").Scanner;
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const pw_includes = b.run(&.{ "pkg-config", "--cflags-only-I", "libpipewire-0.3" });
 
     // The pinned Zig scanner cannot generate the new server error helpers
     // from Wayland 1.26's XML. This engine uses the older client protocol subset.
@@ -37,6 +38,18 @@ pub fn build(b: *std.Build) void {
     exe.linkSystemLibrary("EGL");
     exe.linkSystemLibrary("GL");
     exe.linkSystemLibrary("png");
+    exe.root_module.linkSystemLibrary("utf8proc", .{ .preferred_link_mode = .static });
+    exe.linkSystemLibrary("dl");
+    var includes = std.mem.tokenizeAny(u8, pw_includes, " \r\n\t");
+    var c_flags: std.ArrayList([]const u8) = .empty;
+    while (includes.next()) |flag| {
+        if (!std.mem.startsWith(u8, flag, "-I")) continue;
+        const path = flag[2..];
+        exe.root_module.addSystemIncludePath(.{ .cwd_relative = path });
+        // Do not retain the header store paths in the Nix runtime closure.
+        c_flags.append(b.allocator, b.fmt("-ffile-prefix-map={s}=/usr/include/{s}", .{ path, std.fs.path.basename(path) })) catch @panic("out of memory");
+    }
+    exe.addCSourceFile(.{ .file = b.path("src/pipewire_capture.c"), .flags = c_flags.items });
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

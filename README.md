@@ -155,8 +155,10 @@ line is ignored.
 
 With none of `--audio`, `--test-beat`, or `--beat-clock`, PaperPipes never
 connects to PipeWire, opens UDP sockets, or starts audio helpers. `--audio`
-enables capture in live Wayland mode only and requires `wpctl` (WirePlumber)
-and `pw-record` (PipeWire) on `PATH`.
+enables capture in live Wayland mode only. Desktop and mic capture use
+`pw-record` (PipeWire) and `wpctl` (WirePlumber) on `PATH`. Per-app capture
+loads `libpipewire-0.3.so.0` directly, first from the system library path and
+then beside the PipeWire installation that supplies `pw-record` on `PATH`.
 
 - `--audio` or `--audio --audio-source desktop` listens only to the monitor
   ports of the desktop's default output at startup. It never falls back to
@@ -165,6 +167,19 @@ and `pw-record` (PipeWire) on `PATH`.
 - `--audio --audio-source mic` explicitly opts into the default input. The
   renderer uses the audio only to compute the lighting and motion levels;
   it does not save or play the samples.
+- `--audio --audio-app 'Firefox'` listens only to the named app's playback
+  stream. The name must be 1 to 128 bytes without ASCII control characters.
+  Matching ignores case and prefers exact matches over substrings,
+  checking the application name, process binary and node name in that order.
+  Ties go to the lowest PipeWire object serial. If the app is absent or closes,
+  capture goes silent and waits for it to return, without switching to the
+  microphone or desktop mix. Discovery and capture share one connection, so a
+  server restart cannot retarget the old stream serial. This cannot be combined with `--audio-source mic`,
+  `--test-beat`, `--export-still-png`, `--render-frames`, or `--preview-live`.
+  Per-app capture stays silent and logs one warning if `PIPEWIRE_NODE` or
+  `PIPEWIRE_AUTOCONNECT` is set (even to an empty value), or if `PIPEWIRE_PROPS`
+  is non-empty. PipeWire can use those variables to override stream routing.
+  Unset them before launching with `--audio-app`.
 - `--beat-clock [PORT]` binds a nonblocking IPv4 loopback-only UDP socket on
   `127.0.0.1:PORT` (default `41920`, valid range `1024..65535`) to receive
   `PAPERBEAT/1` transport packets without opening PipeWire. It accepts both
@@ -258,7 +273,7 @@ bash tests/stills.sh ./result/bin/paperpipes
 python3 tests/preview.py ./result/bin/paperpipes
 # Requires sway, swaymsg, grim, dbus-run-session and Python 3
 dbus-run-session -- python3 tests/status.py ./result/bin/paperpipes
-# Additionally requires PipeWire tools, WirePlumber, strace and grim
+# Additionally requires PipeWire tools, WirePlumber, strace, grim and cc
 dbus-run-session -- python3 tests/verify-pipewire.py ./result/bin/paperpipes
 # Offline WAV/FFmpeg and Utah mesh smoke test (requires ffmpeg, ffprobe, magick, strace)
 python3 tests/render-frames.py ./result/bin/paperpipes
@@ -269,7 +284,7 @@ classic, jade and mixed PNG and preview bytes with a baseline built using the
 same graphics stack.
 
 The flake pins Zig 0.15.2 and provides Wayland, the protocol scanner, GLVND
-and libpng. After fetching the inputs and dependencies, use `nix build
+and libpng, plus utf8proc for case-insensitive app names. After fetching the inputs and dependencies, use `nix build
 --offline` or `nix run --offline .#build -- test`. The runtime still needs a
 working EGL vendor driver.
 

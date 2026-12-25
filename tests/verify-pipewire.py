@@ -19,6 +19,9 @@ import tempfile
 import termios
 import time
 import wave
+from types import SimpleNamespace
+
+import app_capture_fixture
 
 BIN = Path(sys.argv[1]).resolve()
 
@@ -58,7 +61,7 @@ def ignore_sigchld():
 
 
 @contextlib.contextmanager
-def app(*args, path=None, trace=None, inherit_ignored_sigchld=False, wayland_debug=False, managed=False, stdin=None):
+def app(*args, path=None, trace=None, inherit_ignored_sigchld=False, wayland_debug=False, managed=False, stdin=None, extra=None):
     read, write = os.pipe2(os.O_CLOEXEC)
     if managed:
         args = ("--live-control", *args)
@@ -66,6 +69,7 @@ def app(*args, path=None, trace=None, inherit_ignored_sigchld=False, wayland_deb
             stdin = sp.PIPE
     prefix = () if trace is None else trace_args(trace)
     child_env = dict(os.environ) if path is None else dict(os.environ, PATH=str(path))
+    child_env.update(extra or {})
     if wayland_debug:
         child_env["WAYLAND_DEBUG"] = "client"
     with os.fdopen(read, "rb", buffering=0) as reader, tempfile.TemporaryFile() as log:
@@ -151,7 +155,7 @@ def assert_silent_trace(trace, description):
     trace_text = trace.read_text()
     execs = [line for line in trace_text.splitlines() if "execve(" in line]
     sockets = re.findall(r'sun_path="[^"]*pipewire[^\"]*"', trace_text)
-    helpers = [line for line in execs if re.search(r'(?:wpctl|pw-record)"', line)]
+    helpers = [line for line in execs if re.search(r'(?:wpctl|pw-dump|pw-record)"', line)]
     assert execs and not helpers and not sockets, (description, helpers, sockets)
     print(f"{description}: {len(helpers)} helper execs, {len(sockets)} PipeWire connects", flush=True)
 
@@ -256,6 +260,41 @@ def visual_checks(root, sink):
             assert player.wait(timeout=6) == 0
         wait_for(lambda: screenshot() == silent, "lighting did not return to exact silence", timeout=5)
     print(f"virtual sink PCM: live Wayland brightened +{lift:.2f} RGB out of 255, then returned to exact silence", flush=True)
+
+
+def app_routing_checks(root):
+    args = ("--freeze-at", "650", "--finish", "matte")
+    with app(*args) as (_, ready, _):
+        ready()
+        silent = screenshot()
+        assert sum(silent) > 10000 and silent == screenshot()
+    lit = sum(any(silent[i:i + 3]) for i in range(0, len(silent), 3))
+    baseline = sum(silent)
+
+    @contextlib.contextmanager
+    def launch(label, name, env):
+        capture = ("--audio", "--audio-app", name) if name is not None else ()
+        with app(*args, *capture, extra=env) as (child, ready, logs):
+            ready()
+
+            def frame():
+                assert child.poll() is None, (label, logs())
+                assert not children(child.pid), "native app capture must not spawn audio tools"
+                return screenshot()
+
+            def loud():
+                lift = (sum(frame()) - baseline) / (lit * 3)
+                return f'+{lift:.2f} RGB' if lift > 3 else None
+
+            client = SimpleNamespace(quiet=lambda: frame() == silent, loud=loud)
+            yield client
+            child.terminate()
+            assert child.wait(timeout=5) == 0, logs()
+            stderr = logs()
+            client.logs = lambda: stderr
+
+    evidence = os.getenv("PAPERPIPES_APP_EVIDENCE")
+    app_capture_fixture.verify(root / "native", os.environ, launch, evidence=Path(evidence) if evidence else None)
 
 
 def missing_checks(root):
@@ -535,6 +574,7 @@ with tempfile.TemporaryDirectory(prefix="pp-pw-") as tmp:
             sink = create("pp.sink", "Audio/Sink")
             call("wpctl", "set-default", str(sink))
             visual_checks(root, sink)
+            app_routing_checks(root)
             live_control_checks(sink)
             half_close_check()
             path = missing_checks(root)

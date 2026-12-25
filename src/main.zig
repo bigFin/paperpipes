@@ -28,7 +28,8 @@ const usage =
     \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic] [--wireframe] [--glow] [--pulse 0.0..2.0]
     \\  [--speed 0.25..4.0] [--camera-speed 0.25..4.0] [--pipe-radius 0.5..2.0] [--pipe-count 1..8] [--no-msaa]
     \\  [--freeze-at N] (wallpaper or still only)
-    \\  [--audio [--audio-source desktop|mic] | --test-beat] (capture is Wayland only)
+    \\  [--audio [--audio-source desktop|mic] [--audio-app <name>] | --test-beat] (Wayland capture only)
+    \\    --audio-app captures only the named playback app, waits silently, and excludes mic
     \\  [--beat-clock [PORT]] (loopback UDP PAPERBEAT/1, default 41920; merges with --audio)
     \\
 ;
@@ -72,7 +73,7 @@ const RenderOptions = struct {
         return @intFromFloat(frames);
     }
 };
-const AudioMode = union(enum) { silent, capture: audio.Source, test_beat };
+const AudioMode = union(enum) { silent, capture: audio.Capture, test_beat };
 fn positive(comptime T: type, value: []const u8, max: T, comptime err: anyerror) !T {
     const n = std.fmt.parseInt(T, value, 10) catch return err;
     if (n <= 0 or n > max) return err;
@@ -126,6 +127,7 @@ const Options = struct {
         var capture = false;
         var test_beat = false;
         var audio_source: ?audio.Source = null;
+        var audio_app: ?[]const u8 = null;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const key = args[i];
@@ -208,6 +210,9 @@ const Options = struct {
                 o.finish = std.meta.stringToEnum(model.Finish, value) orelse return error.InvalidFinish;
             } else if (eq(u8, key, "--audio-source")) {
                 audio_source = std.meta.stringToEnum(audio.Source, value) orelse return error.InvalidAudioSource;
+            } else if (eq(u8, key, "--audio-app")) {
+                if (!@import("pipewire_app.zig").validName(value)) return error.InvalidAudioAppName;
+                audio_app = value;
             } else if (eq(u8, key, "--speed")) {
                 o.speed = try model.parseSpeed(value);
             } else if (eq(u8, key, "--camera-speed")) {
@@ -250,6 +255,10 @@ const Options = struct {
                 o.size = .{ .w = w, .h = h };
             } else return error.UnknownOption;
         }
+        if (audio_app != null) {
+            if (!capture) return error.AudioAppRequiresAudio;
+            if (audio_source == .mic or test_beat or o.size != null or render_size != null or preview_live) return error.ConflictingAudioAppOptions;
+        }
         if (o.live_control and (o.status_fd == null or o.size != null or preview_live or render_size != null)) return error.ConflictingLiveControlOptions;
         if (render_size) |size| {
             if (capture or o.status_fd != null or o.output != null or o.overlay or o.size != null or preview_live or o.freeze != null or frame_rate_set or preview_fields or (wav != null and test_beat) or o.beat_clock != null) return error.ConflictingRenderOptions;
@@ -270,12 +279,18 @@ const Options = struct {
         if ((capture or o.beat_clock != null) and test_beat) return error.ConflictingAudioOptions;
         if (audio_source != null and !capture) return error.AudioSourceRequiresAudio;
         if (capture and (o.preview != null or o.size != null)) return error.CaptureRequiresWayland;
-        if (capture) o.audio_mode = .{ .capture = audio_source orelse .desktop } else if (test_beat) o.audio_mode = .test_beat;
+        if (capture) {
+            o.audio_mode = .{ .capture = if (audio_app) |name| .{ .app = name } else .{ .default = audio_source orelse .desktop } };
+        } else if (test_beat) o.audio_mode = .test_beat;
         return o;
     }
 };
 
 const Status = struct {
+    const audio_offset = 2;
+    const audio_count = @typeInfo(audio.Input.PollFds).array.len;
+    const control_in = audio_offset + audio_count;
+    const control_out = control_in + 1;
     const Event = enum { waiting, ready };
     fd: ?i32,
     signal: i32,
@@ -321,14 +336,14 @@ const Status = struct {
         s.last = next;
     }
 
-    fn audioFds(s: *Status) [2]posix.pollfd {
+    fn audioFds(s: *Status) audio.Input.PollFds {
         return if (s.input) |input| input.pollfds() else @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     }
 
     fn poll(s: *Status, fds: []posix.pollfd, timeout: i32) !void {
         _ = try posix.poll(fds, if (s.input) |input| input.limitWait(timeout) else timeout);
         if (fds[1].revents != 0) return;
-        if (s.input) |input| input.service(fds[2].revents, fds[3].revents);
+        if (s.input) |input| input.service(fds[audio_offset..][0..audio_count]);
     }
 };
 fn logicalAxis(mode: u32, factor: u64, fallback: u32) u32 {
@@ -566,11 +581,11 @@ fn wait(display: *wl.Display, status: *Status, timeout: i32) !Wake {
         if (!session.eof and (!pending or session.drain_until == null)) {
             // Poll for a peer's write-half shutdown even when backpressure
             // stops us reading. A socket can report RDHUP without HUP.
-            fds[4].fd = posix.STDIN_FILENO;
-            fds[4].events = poll_rdhup;
-            if (!pending or !session.buffered()) fds[4].events |= posix.POLL.IN;
+            fds[Status.control_in].fd = posix.STDIN_FILENO;
+            fds[Status.control_in].events = poll_rdhup;
+            if (!pending or !session.buffered()) fds[Status.control_in].events |= posix.POLL.IN;
         }
-        if (pending) fds[5].fd = status.fd.?;
+        if (pending) fds[Status.control_out].fd = status.fd.?;
     }
     switch (display.flush()) {
         .SUCCESS => {},
@@ -584,10 +599,10 @@ fn wait(display: *wl.Display, status: *Status, timeout: i32) !Wake {
         prepared = false;
         if (display.readEvents() != .SUCCESS) return error.Dispatch;
     }
-    if (fds[5].revents & posix.POLL.NVAL != 0) return error.InvalidStatusFd;
-    if (fds[5].revents != 0) try status.controls.?.flush(&status.fd);
-    if (fds[4].revents & (posix.POLL.NVAL | posix.POLL.ERR) != 0) return error.InvalidControlInput;
-    return .{ .control_events = fds[4].revents };
+    if (fds[Status.control_out].revents & posix.POLL.NVAL != 0) return error.InvalidStatusFd;
+    if (fds[Status.control_out].revents != 0) try status.controls.?.flush(&status.fd);
+    if (fds[Status.control_in].revents & (posix.POLL.NVAL | posix.POLL.ERR) != 0) return error.InvalidControlInput;
+    return .{ .control_events = fds[Status.control_in].revents };
 }
 fn updateReaction(current: *model.Reaction, generation: *u64, next: model.Reaction) void {
     if (current.energy == next.energy and current.kick == next.kick) return;
@@ -973,7 +988,7 @@ pub fn main() !u8 {
     defer if (clock_receiver) |receiver| receiver.deinit();
     var input: audio.Input = .{};
     defer input.deinit();
-    // Start only after an explicit opt-in, and before EGL can start threads.
+    // Start only after an explicit opt-in. App lookup is serviced by the live poll loop.
     if (opts.audio_mode == .capture) input.start(opts.audio_mode.capture, signal) catch |err| switch (err) {
         error.Shutdown => return 0,
         else => return err,
@@ -1183,8 +1198,8 @@ test "CLI defaults to static glossy and accepts every camera and finish in each 
 
 test "CLI capture requires explicit opt-in and Wayland; test beat never selects a source" {
     try std.testing.expect((try Options.parse(&.{})).audio_mode == .silent);
-    try std.testing.expectEqual(.desktop, (try Options.parse(&.{"--audio"})).audio_mode.capture);
-    try std.testing.expectEqual(.mic, (try Options.parse(&.{ "--audio-source", "mic", "--audio" })).audio_mode.capture);
+    try std.testing.expectEqual(.desktop, (try Options.parse(&.{"--audio"})).audio_mode.capture.default);
+    try std.testing.expectEqual(.mic, (try Options.parse(&.{ "--audio-source", "mic", "--audio" })).audio_mode.capture.default);
     try std.testing.expectError(error.InvalidAudioSource, Options.parse(&.{ "--audio", "--audio-source", "loopback" }));
     try std.testing.expectError(error.AudioSourceRequiresAudio, Options.parse(&.{ "--audio-source", "desktop" }));
     try std.testing.expectError(error.AudioSourceRequiresAudio, Options.parse(&.{ "--test-beat", "--audio-source", "mic" }));
@@ -1194,6 +1209,23 @@ test "CLI capture requires explicit opt-in and Wayland; test beat never selects 
     try std.testing.expectError(error.CaptureRequiresWayland, Options.parse(&.{ "--export-still-png", "1", "1", "--audio" }));
     for ([_][]const []const u8{ &.{"--test-beat"}, &.{ "--preview-live", "--test-beat" }, &.{ "--export-still-png", "1", "1", "--test-beat" } }) |args|
         try std.testing.expect((try Options.parse(args)).audio_mode == .test_beat);
+}
+
+test "app playback requires explicit live audio and cannot target a mic" {
+    const args = .{ "--audio-app", "App A" };
+    try std.testing.expectError(error.AudioAppRequiresAudio, Options.parse(&args));
+    try std.testing.expectEqualStrings("App A", (try Options.parse(&(args ++ .{"--audio"}))).audio_mode.capture.app);
+    try std.testing.expectEqualStrings("App A", (try Options.parse(&(.{ "--audio", "--audio-source", "desktop", "--status-fd", "3", "--live-control" } ++ args))).audio_mode.capture.app);
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{ "--audio", "--audio-app" }));
+    for ([_][]const u8{ "", "\x00", "\n", "\r", "\x7f", "é" ** 65 }) |bad| {
+        try std.testing.expectError(error.InvalidAudioAppName, Options.parse(&.{ "--audio", "--audio-app", bad }));
+    }
+    const base = .{"--audio"} ++ args;
+    try std.testing.expectError(error.ConflictingAudioAppOptions, Options.parse(&(base ++ .{ "--audio-source", "mic" })));
+    try std.testing.expectError(error.ConflictingAudioAppOptions, Options.parse(&(.{"--test-beat"} ++ base)));
+    try std.testing.expectError(error.ConflictingAudioAppOptions, Options.parse(&(base ++ .{ "--export-still-png", "32", "32" })));
+    try std.testing.expectError(error.ConflictingAudioAppOptions, Options.parse(&(.{ "--render-frames", "32x32" } ++ base)));
+    try std.testing.expectError(error.ConflictingAudioAppOptions, Options.parse(&(base ++ .{"--preview-live"})));
 }
 
 test "CLI validates speed and pipe count, including default and bounds" {

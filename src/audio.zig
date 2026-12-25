@@ -2,8 +2,10 @@
 const std = @import("std");
 const posix = std.posix;
 const helper = @import("helper.zig");
+const pipewire_app = @import("pipewire_app.zig");
 const Reaction = @import("model.zig").Reaction;
 pub const Source = enum { desktop, mic };
+pub const Capture = union(enum) { default: Source, app: []const u8 };
 
 fn smooth(value: *f32, target: f32, seconds: f32, attack: f32, release: f32) void {
     const time = if (target > value.*) attack else release;
@@ -137,15 +139,72 @@ test "offline sample meter captures short opposite-channel hits and releases" {
     try std.testing.expect(meter.level.kick < 0.001 and meter.level.energy < 0.001);
 }
 
+const AppInput = struct {
+    name: []const u8,
+    ready: posix.fd_t,
+    done: std.Thread.ResetEvent = .{},
+    thread: std.Thread = undefined,
+    analyzer: Analyzer = .{},
+    mutex: std.Thread.Mutex = .{},
+    latest: Reaction = .{},
+
+    fn run(input: *AppInput) void {
+        if (pipewire_app.Capture.run(input.name, input, stop, target, pcm)) |blocked| {
+            if (blocked) |key| std.log.warn(pipewire_app.Capture.routing_warning, .{key});
+        } else |err| {
+            std.log.warn("per-app capture unavailable ({s}); continuing silently", .{@errorName(err)});
+        }
+    }
+
+    fn stop(user: *anyopaque) bool {
+        const input: *AppInput = @ptrCast(@alignCast(user));
+        return input.done.isSet();
+    }
+
+    fn target(user: *anyopaque, _: ?u64) void {
+        pcm(user, &.{});
+    }
+
+    fn pcm(user: *anyopaque, bytes: []const u8) void {
+        const input: *AppInput = @ptrCast(@alignCast(user));
+        if (bytes.len == 0) input.analyzer = .{} else input.analyzer.feed(bytes);
+        const latest = input.analyzer.reaction;
+        input.mutex.lock();
+        const changed = !std.meta.eql(input.latest, latest);
+        input.latest = latest;
+        input.mutex.unlock();
+        if (changed) _ = posix.write(input.ready, std.mem.asBytes(&@as(u64, 1))) catch 0;
+    }
+};
+
 pub const Input = struct {
+    pub const PollFds = [2]posix.pollfd;
     const jitter = 60 * std.time.ns_per_ms;
     const decay_step = 20 * std.time.ns_per_ms;
     child: ?helper.Child = null,
     analyzer: Analyzer = .{},
     timer: ?std.time.Timer = null,
     decay_at: ?u64 = null,
+    app: ?AppInput = null,
 
-    pub fn start(input: *Input, source: Source, signal: posix.fd_t) !void {
+    pub fn start(input: *Input, capture: Capture, signal: posix.fd_t) !void {
+        const source = switch (capture) {
+            .app => |name| {
+                if (!pipewire_app.validName(name)) return error.InvalidAudioAppName;
+                if (pipewire_app.Capture.routingOverride()) |key| {
+                    std.log.warn(pipewire_app.Capture.routing_warning, .{key});
+                    return;
+                }
+                const flags = std.os.linux.EFD;
+                const ready = try posix.eventfd(0, flags.CLOEXEC | flags.NONBLOCK);
+                errdefer posix.close(ready);
+                input.app = .{ .name = name, .ready = ready };
+                errdefer input.app = null;
+                input.app.?.thread = try std.Thread.spawn(.{}, AppInput.run, .{&input.app.?});
+                return;
+            },
+            .default => |source| source,
+        };
         const timer = try std.time.Timer.start();
         input.child = startCapture(source, signal) catch |err| {
             if (err == error.Shutdown) return err;
@@ -156,31 +215,60 @@ pub const Input = struct {
     }
 
     pub fn deinit(input: *Input) void {
+        if (input.app) |*app| {
+            app.done.set();
+            app.thread.join();
+            posix.close(app.ready);
+        }
         if (input.child) |*child| child.deinit();
         input.* = .{};
     }
 
-    pub fn pollfds(input: *const Input) [2]posix.pollfd {
-        const child = input.child orelse return .{ helper.watched(-1, 0), helper.watched(-1, 0) };
-        return .{ helper.watched(child.stdout, posix.POLL.IN), helper.watched(child.pidfd, posix.POLL.IN) };
+    pub fn pollfds(input: *const Input) PollFds {
+        if (input.app) |*app| return .{ helper.watched(app.ready, posix.POLL.IN), helper.watched(-1, 0) };
+        if (input.child) |child| {
+            return .{ helper.watched(child.stdout, posix.POLL.IN), helper.watched(child.pidfd, posix.POLL.IN) };
+        }
+        return @splat(helper.watched(-1, 0));
     }
 
     pub fn limitWait(input: *Input, timeout: i32) i32 {
-        const child = input.child orelse return timeout;
         var limit = if (timeout < 0) std.math.maxInt(i32) else timeout;
-        if (child.pidfd < 0) limit = @min(limit, 100);
+        if (input.child) |child| {
+            if (child.pidfd < 0) limit = @min(limit, 100);
+        }
         if (input.decay_at) |at| {
-            const left = at -| input.timer.?.read();
-            limit = @min(limit, @as(i32, @intCast((left + std.time.ns_per_ms - 1) / std.time.ns_per_ms)));
+            limit = @min(limit, input.msUntil(at));
         }
         return if (limit == std.math.maxInt(i32)) timeout else limit;
     }
 
-    pub fn reaction(input: *const Input) Reaction {
+    fn msUntil(input: *Input, at: u64) i32 {
+        const left = at -| input.timer.?.read();
+        return @intCast((left + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+    }
+
+    pub fn reaction(input: *Input) Reaction {
+        if (input.app) |*app| {
+            app.mutex.lock();
+            defer app.mutex.unlock();
+            return app.latest;
+        }
         return input.analyzer.reaction;
     }
 
-    pub fn service(input: *Input, stdout_events: i16, pid_events: i16) void {
+    pub fn service(input: *Input, fds: *const PollFds) void {
+        if (input.app) |*app| {
+            if (fds[0].revents != 0) {
+                var counter: [8]u8 = undefined;
+                _ = posix.read(app.ready, &counter) catch 0;
+            }
+            return;
+        }
+        input.serviceRecorder(fds[0].revents, fds[1].revents);
+    }
+
+    fn serviceRecorder(input: *Input, stdout_events: i16, pid_events: i16) void {
         const child = if (input.child) |*c| c else return;
         const closed = stdout_events & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL) != 0;
         if (pid_events != 0 or closed or child.pidfd < 0) child.reap();
@@ -272,6 +360,10 @@ fn startCapture(source: Source, signal: posix.fd_t) !helper.Child {
     // The pinned sink must not be replaced with a default source if it disappears.
     const pin = "node.dont-fallback = true node.dont-move = true node.dont-reconnect = true";
     const properties = if (source == .desktop) "{ stream.capture.sink = true " ++ pin ++ " }" else "{ " ++ pin ++ " }";
+    return record(target, properties);
+}
+
+fn record(target: [:0]const u8, properties: [:0]const u8) !helper.Child {
     return helper.Child.spawn(&.{ "pw-record", "--target", target, "-P", properties, "--raw", "--rate", "48000", "--channels", "2", "--format", "s16", "-" }, false);
 }
 

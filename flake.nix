@@ -28,11 +28,14 @@
         zig = zig2nix.outputs.packages.${system}.zig-0_15_2;
       };
       pkgs = env.pkgs;
+      utf8procStatic = pkgs.utf8proc.override {enableStatic = true;};
 
       # Deps that need to be present when we run 'zig build'
       zigBuildDeps = with env.pkgs; [
         wayland-protocols
         wayland-scanner
+        pkg-config
+        pipewire.dev
       ];
 
       appDeps =
@@ -41,6 +44,7 @@
           wayland
           libglvnd
           libpng
+          utf8procStatic
         ]);
     in
       with env.pkgs.lib; rec {
@@ -51,12 +55,14 @@
 
           # Packages required for compiling
           nativeBuildInputs = zigBuildDeps;
+          disallowedRequisites = [pkgs.pipewire.dev pkgs.pipewire.out];
 
           # Packages required for linking
           buildInputs = with env.pkgs; [
             wayland
             libglvnd
             libpng
+            utf8procStatic
           ];
 
           # We're linking against stuff like libwayland-client.so so we need the system
@@ -64,6 +70,7 @@
           zigPreferMusl = false;
           postInstall = ''
             install -Dm644 ${./LICENSE} "$out/share/licenses/paperpipes/LICENSE"
+            install -Dm644 ${utf8procStatic.src}/LICENSE.md "$out/share/licenses/paperpipes/utf8proc-LICENSE.md"
           '';
         };
 
@@ -73,7 +80,7 @@
 
           # Libraries required for runtime
           # These packages will be added to the LD_LIBRARY_PATH
-          zigWrapperLibs = attrs.buildInputs or [];
+          zigWrapperLibs = filter (dep: dep != utf8procStatic) (attrs.buildInputs or []);
         });
 
         # Use the same pinned Nix dependencies even with an empty user Zig cache.
