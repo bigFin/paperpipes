@@ -39,6 +39,7 @@ pub const Renderer = struct {
     samples: i32 = 0,
     program: u32 = 0,
     vao: u32 = 0,
+    bounds: i32 = -1,
     aspect: i32 = -1,
     resolution: i32 = -1,
     removal: i32 = -1,
@@ -47,6 +48,8 @@ pub const Renderer = struct {
     finish: i32 = -1,
     wireframe: i32 = -1,
     glow: i32 = -1,
+    pulse: i32 = -1,
+    pulse_phase: i32 = -1,
     energy: i32 = -1,
     kick: i32 = -1,
     buffers: [2]u32 = undefined,
@@ -135,7 +138,8 @@ pub const Renderer = struct {
         if (ok == 0) return error.ShaderLink;
         c.glUseProgram(r.program);
         const bounds = @import("model.zig").bounds;
-        c.glUniform3f(c.glGetUniformLocation(r.program, "bounds"), bounds[0], bounds[1], bounds[2]);
+        r.bounds = c.glGetUniformLocation(r.program, "bounds");
+        c.glUniform3f(r.bounds, bounds[0], bounds[1], bounds[2]);
         r.aspect = c.glGetUniformLocation(r.program, "aspect");
         r.resolution = c.glGetUniformLocation(r.program, "resolution");
         r.removal = c.glGetUniformLocation(r.program, "removal");
@@ -144,13 +148,15 @@ pub const Renderer = struct {
         r.finish = c.glGetUniformLocation(r.program, "finishMode");
         r.wireframe = c.glGetUniformLocation(r.program, "wireframeMode");
         r.glow = c.glGetUniformLocation(r.program, "glowMode");
+        r.pulse = c.glGetUniformLocation(r.program, "uPulse");
+        r.pulse_phase = c.glGetUniformLocation(r.program, "uPulsePhase");
         r.energy = c.glGetUniformLocation(r.program, "uAudioEnergy");
         r.kick = c.glGetUniformLocation(r.program, "uAudioKick");
         c.glGenVertexArrays(1, &r.vao);
         c.glBindVertexArray(r.vao);
         c.glGenBuffers(2, &r.buffers);
         for (targets, r.buffers) |target, id| c.glBindBuffer(target, id);
-        inline for (.{ "position", "normal", "color", "finish" }, 0..) |field, i| {
+        inline for (.{ "position", "normal", "color", "finish", "along" }, 0..) |field, i| {
             c.glEnableVertexAttribArray(i);
             c.glVertexAttribPointer(i, @sizeOf(@FieldType(Vertex, field)) / @sizeOf(f32), c.GL_FLOAT, c.GL_FALSE, @sizeOf(Vertex), @ptrFromInt(@offsetOf(Vertex, field)));
         }
@@ -264,6 +270,8 @@ pub const Renderer = struct {
         const h: f32 = @floatFromInt(size.h);
         c.glViewport(0, 0, size.w, size.h);
         c.glClear(c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT);
+        const proj_bounds = sim.projectionBounds();
+        c.glUniform3f(r.bounds, proj_bounds[0], proj_bounds[1], proj_bounds[2]);
         c.glUniform1f(r.aspect, w / h);
         c.glUniform2f(r.resolution, w, h);
         c.glUniform1f(r.removal, @as(f32, @floatFromInt(sim.clear)) / 81);
@@ -273,6 +281,8 @@ pub const Renderer = struct {
         c.glUniform1i(r.finish, @intFromEnum(sim.finish));
         c.glUniform1i(r.wireframe, @intFromBool(sim.wireframe));
         c.glUniform1i(r.glow, @intFromBool(sim.glow));
+        c.glUniform1f(r.pulse, sim.pulse);
+        c.glUniform1f(r.pulse_phase, @floatCast(sim.pulse_phase));
         c.glUniform1f(r.energy, sim.reaction.energy);
         c.glUniform1f(r.kick, sim.reaction.kick);
         c.glPolygonMode(c.GL_FRONT_AND_BACK, if (sim.wireframe) c.GL_LINE else c.GL_FILL);

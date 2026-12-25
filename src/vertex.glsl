@@ -4,12 +4,13 @@
     layout(location=1) in vec3 normal;
     layout(location=2) in vec3 color;
     layout(location=3) in vec2 finish;
+    layout(location=4) in float along;
     uniform vec3 bounds;
     uniform float aspect;
     uniform vec2 orbit;
     uniform vec2 elevation;
     out vec3 N, base, eye;
-    out float audioAlong;
+    out float audioAlong, pipeAlong;
     flat out vec2 surfaceFinish;
     void main(){
       // Fit the nearest face, not the center plane. The limiting axis
@@ -39,4 +40,5 @@
       eye=vec3(-p.xy,depth);
       surfaceFinish=finish;
       audioAlong=dot(position,vec3(0.071,0.089,-0.065));
+      pipeAlong=along;
     }

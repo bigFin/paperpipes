@@ -14,6 +14,10 @@ pub const Theme = enum {
     amber,
     vapor,
     aurora,
+    catppuccin,
+    gruvbox,
+    dracula,
+    rosepine,
 
     fn palette(theme: Theme) []const Material {
         return switch (theme) {
@@ -29,6 +33,10 @@ pub const Theme = enum {
             .amber => &amber,
             .vapor => &vapor,
             .aurora => &aurora,
+            .catppuccin => &catppuccin,
+            .gruvbox => &gruvbox,
+            .dracula => &dracula,
+            .rosepine => &rosepine,
         };
     }
     fn fitting(theme: Theme) ?Material {
@@ -44,10 +52,14 @@ pub const Theme = enum {
             .amber => material(0xFFE4A3, 0.78, 0.24), // bright phosphor champagne
             .vapor => material(0xFFF3B0, 0.80, 0.24), // pastel sunset chrome
             .aurora => material(0xDDF6F0, 0.84, 0.24), // glacial silver
+            .catppuccin => material(0xF5E0DC, 0.72, 0.28), // rosewater satin pearl
+            .gruvbox => material(0xEBDBB2, 0.68, 0.36), // warm cream brass
+            .dracula => material(0xF8F8F2, 0.84, 0.22), // moonlight chrome
+            .rosepine => material(0xF6C177, 0.80, 0.28), // brushed rose gold
         };
     }
 };
-pub const Joints = enum { classic, mixed, teapot, crystal };
+pub const Joints = enum { classic, mixed, teapot, crystal, gear };
 pub const Camera = enum { static, orbit, drift };
 pub const Finish = enum(i32) { glossy = 0, matte = 1, metallic = 2 };
 pub const Reaction = struct { energy: f32 = 0, kick: f32 = 0 };
@@ -104,6 +116,26 @@ const aurora = [_]Material{
     material(0x8B5CF6, 0.38, 0.34), material(0x1FA68A, 0.26, 0.42),
     material(0xC084FC, 0.32, 0.31),
 };
+const catppuccin = [_]Material{
+    material(0x94E2D5, 0.24, 0.36), material(0xB4BEFE, 0.28, 0.34),
+    material(0xFAB387, 0.22, 0.38), material(0xF5C2E7, 0.20, 0.35),
+    material(0xCBA6F7, 0.30, 0.33),
+};
+const gruvbox = [_]Material{
+    material(0xFE8019, 0.28, 0.44), material(0xB8BB26, 0.18, 0.52),
+    material(0xFB4934, 0.22, 0.46), material(0xFABD2F, 0.38, 0.36),
+    material(0x8EC07C, 0.20, 0.48),
+};
+const dracula = [_]Material{
+    material(0xBD93F9, 0.36, 0.30), material(0xFF79C6, 0.30, 0.28),
+    material(0x8BE9FD, 0.40, 0.25), material(0x50FA7B, 0.32, 0.29),
+    material(0x6272A4, 0.44, 0.40),
+};
+const rosepine = [_]Material{
+    material(0xEBBCBA, 0.26, 0.36), material(0x31748F, 0.38, 0.40),
+    material(0x9CCFD8, 0.28, 0.32), material(0xC4A7E7, 0.32, 0.34),
+    material(0xEB6F92, 0.24, 0.38),
+};
 pub const default_pipe_count = 1;
 pub const max_pipe_count = 8;
 pub const default_pipe_radius: f32 = 1.0;
@@ -112,6 +144,9 @@ pub const max_pipe_radius = 2.0;
 pub const default_camera_speed: f64 = 1.0;
 pub const min_camera_speed = 0.25;
 pub const max_camera_speed = 4.0;
+pub const default_pulse: f32 = 0.0;
+pub const min_pulse = 0.0;
+pub const max_pulse = 2.0;
 fn validFloatChars(value: []const u8) bool {
     if (value.len == 0) return false;
     for (value) |ch| if (std.mem.indexOfScalar(u8, "0123456789.eE+-", ch) == null) return false;
@@ -134,12 +169,19 @@ pub fn parseCameraSpeed(value: []const u8) !f64 {
     if (!std.math.isFinite(speed) or speed < min_camera_speed or speed > max_camera_speed) return error.InvalidCameraSpeed;
     return speed;
 }
+pub fn parsePulse(value: []const u8) !f32 {
+    if (!validFloatChars(value)) return error.InvalidPulse;
+    const pulse = std.fmt.parseFloat(f64, value) catch return error.InvalidPulse;
+    if (!std.math.isFinite(pulse) or pulse < min_pulse or pulse > max_pulse) return error.InvalidPulse;
+    return if (pulse == 0) 0 else @floatCast(pulse);
+}
 const max_segments = 200;
 const Cell = @Vector(3, i16);
 const directions = [_]Cell{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 } };
 const count = 15 * 11 * 15;
 // Half-extents at seven world units per cell, plus clearance for the spout.
 pub const bounds = Vec{ 49 + 3, 35 + 3, 49 + 3 };
+pub const gear_tip_scale: f32 = 2.10;
 fn index(p: Cell) ?usize {
     if (@reduce(.Or, @abs(p) > @as(@Vector(3, u16), .{ 7, 5, 7 }))) return null;
     return @intCast(p[0] + 7 + 15 * (p[1] + 5) + 165 * (p[2] + 7));
@@ -166,11 +208,12 @@ const Stream = struct {
     }
 };
 pub const Event = struct {
-    kind: enum { start, tube, elbow, ball, pot, end, teapot, crystal },
+    kind: enum { start, tube, elbow, ball, pot, end, teapot, crystal, gear },
     corner: Vec,
     material: Material,
     dir: Vec = @splat(0),
     next: Vec = @splat(0),
+    along: f32 = 0,
     trimmed: bool = false,
     round_start: bool = true,
 };
@@ -192,6 +235,8 @@ pub const Model = struct {
     finish: Finish = .glossy,
     wireframe: bool = false,
     glow: bool = false,
+    pulse: f32 = default_pulse,
+    pulse_phase: f64 = 0,
     reaction: Reaction = .{},
     phase: f64 = 0,
 
@@ -204,6 +249,12 @@ pub const Model = struct {
 
     pub fn fitting(m: *const Model) ?Material {
         return m.theme.fitting();
+    }
+
+    pub fn projectionBounds(m: *const Model) Vec {
+        if (m.joints != .gear) return bounds;
+        const clearance = @max(@as(f32, 3), gear_tip_scale * m.pipe_radius);
+        return .{ 49 + clearance, 35 + clearance, 49 + clearance };
     }
 
     pub fn setPipeRadius(m: *Model, radius: f32) void {
@@ -257,6 +308,7 @@ pub const Model = struct {
         m.seed = seed;
         m.scene = 0;
         m.progress = 0;
+        m.pulse_phase = 0;
         m.plan();
     }
 
@@ -321,7 +373,8 @@ pub const Model = struct {
             previous = finish.color;
             std.mem.copyForwards(Material, colors[k .. palette.len - 1], colors[k + 1 .. palette.len]);
             var prior: ?usize = null;
-            while (true) {
+            var step_index: usize = 0;
+            while (true) : (step_index += 1) {
                 used[index(pos).?] = true;
                 var options: [9]usize = undefined;
                 var n: usize = 0;
@@ -338,13 +391,19 @@ pub const Model = struct {
                     n += 3;
                 }
                 const next = if (n == 0 or remaining == 0) null else options[walk.pick(n)];
-                var e: Event = .{ .kind = .start, .corner = @floatFromInt(pos * @as(Cell, @splat(7))), .material = finish };
+                var e: Event = .{
+                    .kind = .start,
+                    .corner = @floatFromInt(pos * @as(Cell, @splat(7))),
+                    .material = finish,
+                    .along = @as(f32, @floatFromInt(step_index)) * 7,
+                };
                 if (prior) |d| {
                     e.dir = @floatFromInt(directions[d]);
                     e.trimmed = m.events[m.len - 1].kind == .elbow;
                     e.kind = if (next == null) .end else if (next == prior) .tube else turn: {
                         e.next = @floatFromInt(directions[next.?]);
                         if (m.joints == .crystal) break :turn .crystal;
+                        if (m.joints == .gear) break :turn .gear;
                         const r = if (m.joints != .classic) joint.pick(100) else 100;
                         break :turn if (r == 0 and m.joints == .mixed) .pot else if (r < 25) .ball else if (m.joints == .teapot and teapots.pick(100) < 14) .teapot else .elbow;
                     };
@@ -402,8 +461,14 @@ pub const Model = struct {
         const momentum = 1 + 0.23 * @as(f64, m.reaction.energy);
         m.phase = @mod(m.phase + seconds * speed * m.camera_speed * momentum * (2 * std.math.pi / period), 2 * std.math.pi);
     }
+    pub fn advancePulse(m: *Model, seconds: f64, speed: f64) void {
+        if (m.pulse <= 0) return;
+        const boost = 1 + 0.45 * @as(f64, m.reaction.energy) + 0.35 * @as(f64, m.reaction.kick);
+        m.pulse_phase = @mod(m.pulse_phase + seconds * speed * boost * (2 * std.math.pi * 1.25), 2 * std.math.pi);
+    }
     pub fn advance(m: *Model, ticks: f64, seconds: f64, speed: f64) void {
         m.advanceCamera(seconds, speed);
+        m.advancePulse(seconds, speed);
         m.progress += ticks * speed;
         while (m.progress >= 1) {
             m.progress -= 1;
@@ -472,7 +537,7 @@ test "freeze counts segments, exhausted scene clears and restarts" {
 }
 
 test "all palettes keep the seeded walk and use each color before repeating" {
-    try std.testing.expectEqual(12, std.enums.values(Theme).len);
+    try std.testing.expectEqual(16, std.enums.values(Theme).len);
     const baseline = Model.init(7, .classic, .mixed, 1);
     for (std.enums.values(Theme)) |theme| {
         const sim = Model.init(7, theme, .mixed, 1);
@@ -684,5 +749,72 @@ test "parsePipeRadius and parseCameraSpeed enforce strict bounds and reject NaN 
     try std.testing.expectEqual(@as(f64, 4.0), try parseCameraSpeed("4.0"));
     for ([_][]const u8{ "", "0.249999", "4.000001", "0", "-0.5", "nan", "NaN", "inf", "-inf", "+inf", "1e999", "1_0", "0x1p0", "abc" }) |bad| {
         try std.testing.expectError(error.InvalidCameraSpeed, parseCameraSpeed(bad));
+    }
+    try std.testing.expectEqual(@as(f32, 0.0), try parsePulse("0"));
+    try std.testing.expectEqual(@as(f32, 0.0), try parsePulse("0.0"));
+    try std.testing.expect(!std.math.signbit(try parsePulse("-0.0")));
+    try std.testing.expectEqual(@as(f32, 1.2), try parsePulse("1.2"));
+    try std.testing.expectEqual(@as(f32, 2.0), try parsePulse("2.0"));
+    for ([_][]const u8{ "", "-0.000001", "2.000001", "-1", "nan", "NaN", "inf", "-inf", "+inf", "1e999", "1_0", "0x1p0", "abc" }) |bad| {
+        try std.testing.expectError(error.InvalidPulse, parsePulse(bad));
+    }
+}
+
+test "gear joints preserve seeded route and place gears at every pipe corner" {
+    for ([_]u64{ 2, 7, 42, 203 }) |seed| {
+        const classic_sim = Model.init(seed, .catppuccin, .classic, 2);
+        const gear_sim = Model.init(seed, .catppuccin, .gear, 2);
+        try std.testing.expectEqual(classic_sim.len, gear_sim.len);
+        var gears: usize = 0;
+        for (classic_sim.events[0..classic_sim.len], gear_sim.events[0..gear_sim.len]) |a, b| {
+            try std.testing.expectEqual(a.corner, b.corner);
+            try std.testing.expectEqual(a.material, b.material);
+            try std.testing.expectEqual(a.along, b.along);
+            try std.testing.expect(!b.trimmed);
+            if (a.kind == .elbow) {
+                try std.testing.expectEqual(.gear, b.kind);
+                gears += 1;
+            } else {
+                try std.testing.expectEqual(a.kind, b.kind);
+            }
+        }
+        try std.testing.expect(gears > 100);
+    }
+}
+
+test "pipe arc-length along advances by cell step and pulse phase responds to beat boost" {
+    const seq = Model.init(11, .gruvbox, .gear, 1);
+    var expected_along: f32 = 0;
+    for (seq.events[0..seq.len]) |e| {
+        if (e.kind == .start) expected_along = 0 else expected_along += 7;
+        try std.testing.expectEqual(expected_along, e.along);
+    }
+    var off = Model.init(11, .dracula, .gear, 2);
+    off.advance(1, 0.05, 1.0);
+    try std.testing.expectEqual(@as(f64, 0), off.pulse_phase);
+
+    var calm = Model.init(11, .dracula, .gear, 2);
+    calm.pulse = 1.2;
+    var boosted = calm;
+    boosted.reaction = .{ .energy = 0.8, .kick = 1.0 };
+    calm.advance(1, 0.05, 1.0);
+    boosted.advance(1, 0.05, 1.0);
+    try std.testing.expect(calm.pulse_phase > 0);
+    try std.testing.expect(boosted.pulse_phase > calm.pulse_phase);
+    boosted.reset(19);
+    try std.testing.expectEqual(@as(f32, 1.2), boosted.pulse);
+    try std.testing.expectEqual(@as(f64, 0), boosted.pulse_phase);
+
+    for (std.enums.values(Joints)) |style| {
+        for ([_]f32{ 0.5, 1.0, 1.4, 1.5, 2.0 }) |r| {
+            var sim = Model.init(0, .classic, style, 1);
+            sim.setPipeRadius(r);
+            if (style != .gear or gear_tip_scale * r <= 3.0) {
+                try std.testing.expectEqual(bounds, sim.projectionBounds());
+            } else {
+                const b = sim.projectionBounds();
+                try std.testing.expect(b[0] > bounds[0] and b[1] > bounds[1] and b[2] > bounds[2]);
+            }
+        }
     }
 }

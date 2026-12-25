@@ -51,9 +51,10 @@ const Style = struct {
     radius: f32 = model.default_pipe_radius,
     wireframe: bool,
     glow: bool = false,
+    pulse: f32 = model.default_pulse,
 };
 const Command = union(enum) { style: Style, reset: ?u64 };
-const Key = enum { theme, joints, camera, finish, speed, @"camera-speed", pipes, radius, wireframe, glow };
+const Key = enum { theme, joints, camera, finish, speed, @"camera-speed", pipes, radius, wireframe, glow, pulse };
 
 fn parseBool(value: []const u8) ?bool {
     if (eq(u8, value, "on") or eq(u8, value, "true") or eq(u8, value, "1")) return true;
@@ -110,6 +111,7 @@ fn parse(line: Line, current: Style) !Command {
             .radius => style.radius = try model.parsePipeRadius(value),
             .wireframe => style.wireframe = parseBool(value) orelse return error.InvalidWireframe,
             .glow => style.glow = parseBool(value) orelse return error.InvalidGlow,
+            .pulse => style.pulse = try model.parsePulse(value),
         }
     }
     return .{ .style = style };
@@ -169,6 +171,7 @@ pub const Session = struct {
             .radius = sim.pipe_radius,
             .wireframe = sim.wireframe,
             .glow = sim.glow,
+            .pulse = sim.pulse,
         });
         switch (cmd) {
             .style => |style| {
@@ -180,6 +183,7 @@ pub const Session = struct {
                 sim.finish = style.finish;
                 sim.wireframe = style.wireframe;
                 sim.glow = style.glow;
+                sim.pulse = style.pulse;
                 s.speed = style.speed;
             },
             .reset => |seed| {
@@ -238,10 +242,10 @@ test "STYLE is atomic, accepts all fields and preserves omitted values" {
     try std.testing.expectError(error.UnknownKey, parse(.{ .text = "STYLE 3 count=3" }, style));
 }
 
-test "STYLE accepts all twelve themes and wireframe toggles" {
-    for ([_][]const u8{ "tokyo", "amber", "vapor", "aurora" }, [_]model.Theme{ .tokyo, .amber, .vapor, .aurora }) |name, expected| {
+test "STYLE accepts all sixteen themes and wireframe toggles" {
+    for (std.enums.values(model.Theme)) |expected| {
         var buf: [64]u8 = undefined;
-        const cmd = try std.fmt.bufPrint(&buf, "STYLE 1 theme={s}", .{name});
+        const cmd = try std.fmt.bufPrint(&buf, "STYLE 1 theme={s}", .{@tagName(expected)});
         try std.testing.expectEqual(expected, (try parse(.{ .text = cmd }, initial)).style.theme);
     }
     for ([_][]const u8{ "on", "true", "1" }) |yes| {
@@ -345,4 +349,32 @@ test "STYLE parses joints=crystal, radius, camera-speed, and glow atomically and
     const rev_after = sim.geometry_revision;
     try session.command(.{ .text = "STYLE 10 radius=0.75 glow=off" }, &sim, null);
     try std.testing.expect(sim.pipe_radius == 0.75 and !sim.glow and sim.geometry_revision > rev_after and sim.cursor == cursor_before);
+}
+
+test "STYLE parses joints=gear, pulse, and new curated themes atomically" {
+    const cmd = "STYLE 77 theme=catppuccin joints=gear pulse=1.25 glow=on";
+    const parsed = (try parse(.{ .text = cmd }, initial)).style;
+    try std.testing.expectEqual(model.Theme.catppuccin, parsed.theme);
+    try std.testing.expectEqual(model.Joints.gear, parsed.joints);
+    try std.testing.expectEqual(@as(f32, 1.25), parsed.pulse);
+    try std.testing.expect(parsed.glow);
+    try std.testing.expectEqual(parsed, (try parse(.{ .text = "STYLE 78" }, parsed)).style);
+
+    for ([_][]const u8{ "-0.1", "2.01", "nan", "inf", "on", "1_0" }) |bad| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "STYLE 79 theme=dracula joints=gear pulse={s}", .{bad});
+        try std.testing.expectError(error.InvalidPulse, parse(.{ .text = line }, initial));
+    }
+    try std.testing.expectError(error.DuplicateKey, parse(.{ .text = "STYLE 80 pulse=0.5 pulse=1.0" }, initial));
+
+    var sim = model.Model.init(13, .classic, .classic, 1);
+    for (0..12) |_| sim.step();
+    const cursor_before = sim.cursor;
+    var session: Session = .{ .speed = 1 };
+    try session.command(.{ .text = "STYLE 81 theme=gruvbox joints=gear pulse=1.6" }, &sim, null);
+    try std.testing.expect(sim.theme == .gruvbox and sim.joints == .gear and sim.pulse == 1.6 and sim.cursor == cursor_before);
+    try std.testing.expectError(error.InvalidPulse, session.command(.{ .text = "STYLE 82 theme=dracula pulse=2.5" }, &sim, null));
+    try std.testing.expect(sim.theme == .gruvbox and sim.joints == .gear and sim.pulse == 1.6);
+    try session.command(.{ .text = "STYLE 83 theme=rosepine pulse=0" }, &sim, null);
+    try std.testing.expect(sim.theme == .rosepine and sim.joints == .gear and sim.pulse == 0);
 }

@@ -3,7 +3,7 @@ const std = @import("std");
 const model = @import("model.zig");
 const Vec = model.Vec;
 const pi = std.math.pi;
-pub const Vertex = extern struct { position: [3]f32, normal: [3]f32, color: [3]f32, finish: [2]f32 };
+pub const Vertex = extern struct { position: [3]f32, normal: [3]f32, color: [3]f32, finish: [2]f32, along: f32 };
 fn scale(v: Vec, k: f32) Vec {
     return v * @as(Vec, @splat(k));
 }
@@ -41,6 +41,10 @@ const teapot_indices = profile.len * lathe_sides * 6 - windows.len * 8 * 6 + (ha
 const crystal_sides = 8;
 const crystal_vertices = crystal_sides * (3 + 4 + 3);
 const crystal_indices = crystal_sides * (3 + 6 + 3);
+const gear_teeth = 12;
+const gear_perimeter = gear_teeth * 4;
+const gear_vertices = gear_teeth * (18 + 4 * 4 + 18);
+const gear_indices = gear_teeth * (24 + 4 * 6 + 24);
 
 fn colOffset(col: usize, delta: i32) usize {
     return @intCast(@mod(@as(i32, @intCast(col)) + delta, lathe_sides));
@@ -53,6 +57,13 @@ pub const Mesh = struct {
     revision: u64 = 0,
     built: usize = 0,
     material: model.Material = undefined,
+    along: f32 = 0,
+    flow: Vec = @splat(0),
+    anchor: Vec = @splat(0),
+
+    fn vertexAlong(m: *const Mesh, pos: Vec) f32 {
+        return m.along + @reduce(.Add, (pos - m.anchor) * m.flow);
+    }
 
     pub fn deinit(m: *Mesh, alloc: std.mem.Allocator) void {
         m.vertices.deinit(alloc);
@@ -92,6 +103,10 @@ pub const Mesh = struct {
                     v += crystal_vertices;
                     i += crystal_indices;
                 },
+                .gear => {
+                    v += gear_vertices;
+                    i += gear_indices;
+                },
             }
         }
         return .{ v * @sizeOf(Vertex), i * @sizeOf(u32) };
@@ -106,8 +121,8 @@ pub const Mesh = struct {
         const offsets = [2]usize{ m.bytes()[0].len, m.bytes()[1].len };
         while (m.built < sim.cursor) : (m.built += 1) {
             // Reserve the largest possible event (tube plus a teapot) atomically.
-            try m.vertices.ensureUnusedCapacity(alloc, 16 + @max(teapot_vertices, 3 * 144 + 2 * 104));
-            try m.indices.ensureUnusedCapacity(alloc, 48 + @max(teapot_indices, 3 * 768 + 2 * 576));
+            try m.vertices.ensureUnusedCapacity(alloc, 16 + @max(gear_vertices, @max(teapot_vertices, 3 * 144 + 2 * 104)));
+            try m.indices.ensureUnusedCapacity(alloc, 48 + @max(gear_indices, @max(teapot_indices, 3 * 768 + 2 * 576)));
             m.append(sim.events[m.built], sim.fitting(), sim.pipe_radius);
         }
         var ranges: [2]Range = undefined;
@@ -123,7 +138,7 @@ pub const Mesh = struct {
             normal[1] += @sin(latitude) / vertical;
             var p = center + scale(normal, radius);
             p[1] = center[1] + radius * normal[1] * vertical * vertical;
-            m.vertices.appendAssumeCapacity(.{ .position = p, .normal = normal, .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness } });
+            m.vertices.appendAssumeCapacity(.{ .position = p, .normal = normal, .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness }, .along = m.vertexAlong(p) });
             if (row != 0) {
                 const x = base + @as(u32, @intCast(j));
                 const y = base + @as(u32, @intCast((j + 1) % sides));
@@ -153,7 +168,7 @@ pub const Mesh = struct {
     }
     fn point(m: *Mesh, p: Vec) u32 {
         const index: u32 = @intCast(m.vertices.items.len);
-        m.vertices.appendAssumeCapacity(.{ .position = p, .normal = @splat(0), .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness } });
+        m.vertices.appendAssumeCapacity(.{ .position = p, .normal = @splat(0), .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness }, .along = m.along });
         return index;
     }
     fn stitch(m: *Mesh, a: []const u32, b: []const u32) void {
@@ -275,13 +290,15 @@ pub const Mesh = struct {
         for (m.vertices.items[first_vertex..]) |*v| {
             const pos = scale(v.position, r);
             const n = v.normal;
-            v.position = p + scale(x, pos[0]) + scale(up, pos[1]) + scale(z, pos[2]);
+            const world = p + scale(x, pos[0]) + scale(up, pos[1]) + scale(z, pos[2]);
+            v.position = world;
             v.normal = unit(scale(x, n[0]) + scale(up, n[1]) + scale(z, n[2]));
+            v.along = m.vertexAlong(world);
         }
     }
     fn facetVertex(m: *Mesh, p: Vec, n: Vec) u32 {
         const id: u32 = @intCast(m.vertices.items.len);
-        m.vertices.appendAssumeCapacity(.{ .position = p, .normal = n, .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness } });
+        m.vertices.appendAssumeCapacity(.{ .position = p, .normal = n, .color = m.material.color, .finish = .{ m.material.metallic, m.material.roughness }, .along = m.vertexAlong(p) });
         return id;
     }
     fn facetTri(m: *Mesh, a: Vec, b: Vec, c: Vec) void {
@@ -325,15 +342,76 @@ pub const Mesh = struct {
             m.facetTri(lower[next_k], lower[k], bottom);
         }
     }
+    // Extruded 12-tooth cogwheel lying in the bend plane with a beveled central
+    // hub boss on both faces so incoming and outgoing pipes seat cleanly inside.
+    fn gear(m: *Mesh, p: Vec, d: Vec, next: Vec, r: f32) void {
+        const e1 = unit(d - next);
+        const e2 = unit(d + next);
+        const e3 = cross(e1, e2);
+        const rim_z = scale(e3, 0.52 * r);
+        const hub_z = scale(e3, 1.14 * r);
+        const center_top = p + hub_z;
+        const center_bot = p - hub_z;
+        const pitch = 2 * pi / @as(f32, gear_teeth);
+        const tooth_angles = [4]f32{ 0.20, 0.34, 0.66, 0.80 };
+        const tooth_radii = [4]f32{ 1.60 * r, 2.10 * r, 2.10 * r, 1.60 * r };
+
+        var hub_top: [gear_teeth]Vec = undefined;
+        var hub_bot: [gear_teeth]Vec = undefined;
+        var web_top: [gear_teeth]Vec = undefined;
+        var web_bot: [gear_teeth]Vec = undefined;
+        var rim_top: [gear_perimeter]Vec = undefined;
+        var rim_bot: [gear_perimeter]Vec = undefined;
+
+        for (0..gear_teeth) |k| {
+            const base_angle = @as(f32, @floatFromInt(k)) * pitch;
+            const radial = scale(e1, @cos(base_angle)) + scale(e2, @sin(base_angle));
+            hub_top[k] = p + scale(radial, 1.18 * r) + hub_z;
+            hub_bot[k] = p + scale(radial, 1.18 * r) - hub_z;
+            web_top[k] = p + scale(radial, 1.38 * r) + rim_z;
+            web_bot[k] = p + scale(radial, 1.38 * r) - rim_z;
+            for (0..4) |sub| {
+                const a = (@as(f32, @floatFromInt(k)) + tooth_angles[sub]) * pitch;
+                const pt = scale(e1, tooth_radii[sub] * @cos(a)) + scale(e2, tooth_radii[sub] * @sin(a));
+                rim_top[4 * k + sub] = p + pt + rim_z;
+                rim_bot[4 * k + sub] = p + pt - rim_z;
+            }
+        }
+
+        for (0..gear_teeth) |k| {
+            const kn = (k + 1) % gear_teeth;
+            m.facetTri(hub_top[k], hub_top[kn], center_top);
+            m.facetQuad(web_top[k], web_top[kn], hub_top[kn], hub_top[k]);
+            m.facetQuad(web_top[kn], web_top[k], rim_top[4 * k], rim_top[4 * k + 3]);
+            m.facetQuad(rim_top[4 * k + 3], rim_top[4 * k], rim_top[4 * k + 1], rim_top[4 * k + 2]);
+            m.facetTri(web_top[kn], rim_top[4 * k + 3], rim_top[4 * kn]);
+        }
+        for (0..gear_perimeter) |idx| {
+            const next_idx = (idx + 1) % gear_perimeter;
+            m.facetQuad(rim_bot[idx], rim_bot[next_idx], rim_top[next_idx], rim_top[idx]);
+        }
+        for (0..gear_teeth) |k| {
+            const kn = (k + 1) % gear_teeth;
+            m.facetQuad(web_bot[k], web_bot[kn], rim_bot[4 * k + 3], rim_bot[4 * k]);
+            m.facetQuad(rim_bot[4 * k], rim_bot[4 * k + 3], rim_bot[4 * k + 2], rim_bot[4 * k + 1]);
+            m.facetTri(web_bot[kn], rim_bot[4 * kn], rim_bot[4 * k + 3]);
+            m.facetQuad(web_bot[kn], web_bot[k], hub_bot[k], hub_bot[kn]);
+            m.facetTri(hub_bot[kn], hub_bot[k], center_bot);
+        }
+    }
     fn append(m: *Mesh, e: model.Event, fitting: ?model.Material, pipe_radius: f32) void {
         m.material = e.material;
         const p = e.corner;
+        m.anchor = p;
+        m.along = e.along;
         if (e.kind == .start) {
+            m.flow = @splat(0);
             m.material = fitting orelse e.material;
             return m.sphere(p, 1.530734 * pipe_radius, 1);
         }
         const radius = 1.00001 * pipe_radius;
         const d = e.dir;
+        m.flow = d;
         const u: Vec = if (d[0] == 0) .{ 1, 0, 0 } else .{ 0, 1, 0 };
         const v = cross(d, u);
         m.ring(0, 8, p - scale(d, if (e.trimmed) 7 - radius else 7), u, v, pipe_radius, 0, 1);
@@ -342,14 +420,35 @@ pub const Mesh = struct {
         switch (e.kind) {
             .start => unreachable,
             .tube => {},
-            .end, .ball => m.sphere(p, 1.530734 * pipe_radius, 1),
-            .pot => m.pot(p, pipe_radius),
-            .teapot => m.teapot(p, d, e.next, pipe_radius),
-            .crystal => m.crystal(p, d, e.next, pipe_radius),
-            .elbow => for (0..5) |i| {
-                const a = fraction(i, 4) * pi / 2;
-                const radial = scale(e.next, @cos(a)) - scale(d, @sin(a));
-                m.ring(i, 8, p + scale(e.next - radial - d, radius), radial, cross(d, e.next), pipe_radius, 0, 1);
+            .end => m.sphere(p, 1.530734 * pipe_radius, 1),
+            .ball => {
+                m.flow = scale(d + e.next, 0.5);
+                m.sphere(p, 1.530734 * pipe_radius, 1);
+            },
+            .pot => {
+                m.flow = scale(d + e.next, 0.5);
+                m.pot(p, pipe_radius);
+            },
+            .teapot => {
+                m.flow = scale(d + e.next, 0.5);
+                m.teapot(p, d, e.next, pipe_radius);
+            },
+            .crystal => {
+                m.flow = scale(d + e.next, 0.5);
+                m.crystal(p, d, e.next, pipe_radius);
+            },
+            .gear => {
+                m.flow = scale(d + e.next, 0.5);
+                m.gear(p, d, e.next, pipe_radius);
+            },
+            .elbow => {
+                m.flow = @splat(0);
+                for (0..5) |i| {
+                    m.along = e.along + (2 * fraction(i, 4) - 1) * radius;
+                    const a = fraction(i, 4) * pi / 2;
+                    const radial = scale(e.next, @cos(a)) - scale(d, @sin(a));
+                    m.ring(i, 8, p + scale(e.next - radial - d, radius), radial, cross(d, e.next), pipe_radius, 0, 1);
+                }
             },
         }
     }
@@ -567,5 +666,129 @@ test "pipe radius scales mesh geometry and rebuilds cleanly on live radius updat
         const rebuilt = try thin_mesh.update(alloc, &thin_sim);
         try std.testing.expectEqual(@as(usize, 0), rebuilt[0].offset);
         try std.testing.expectEqualSlices(u8, thick_mesh.bytes()[0], thin_mesh.bytes()[0]);
+    }
+}
+
+test "gear joint is one closed manifold cogwheel with exact outward facet normals and finite bounds" {
+    const alloc = std.testing.allocator;
+    const axes = [_]Vec{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 } };
+    const center: Vec = .{ -14, 21, -7 };
+    for ([_]f32{ 0.5, 1.0, 2.0 }) |r| {
+        for (axes) |d| {
+            for (axes) |next| {
+                if (@reduce(.Add, @abs(d * next)) != 0) continue;
+                var mesh: Mesh = .{
+                    .material = .{ .color = .{ 0.9, 0.7, 0.3 }, .metallic = 0.82, .roughness = 0.26 },
+                    .anchor = center,
+                    .along = 42,
+                    .flow = scale(d + next, 0.5),
+                };
+                defer mesh.deinit(alloc);
+                try mesh.vertices.ensureUnusedCapacity(alloc, gear_vertices);
+                try mesh.indices.ensureUnusedCapacity(alloc, gear_indices);
+                mesh.gear(center, d, next, r);
+                try std.testing.expectEqual(gear_vertices, mesh.vertices.items.len);
+                try std.testing.expectEqual(gear_indices, mesh.indices.items.len);
+                for (mesh.vertices.items) |v| {
+                    for (v.position) |coord| try std.testing.expect(std.math.isFinite(coord));
+                    for (v.normal) |coord| try std.testing.expect(std.math.isFinite(coord));
+                    try std.testing.expect(std.math.isFinite(v.along));
+                    const n: Vec = v.normal;
+                    try std.testing.expectApproxEqAbs(@as(f32, 1), @reduce(.Add, n * n), 1e-5);
+                    const rel = @as(Vec, v.position) - center;
+                    const dist = @sqrt(@reduce(.Add, rel * rel));
+                    try std.testing.expect(dist > 1.10 * r and dist < 2.20 * r);
+                }
+                var welded: std.ArrayList(Vec) = .empty;
+                defer welded.deinit(alloc);
+                var edges: std.AutoHashMap([2]u32, u2) = .init(alloc);
+                defer edges.deinit();
+                var volume: f32 = 0;
+                var faces = std.mem.window(u32, mesh.indices.items, 3, 3);
+                while (faces.next()) |tri| {
+                    const a: Vec = @as(Vec, mesh.vertices.items[tri[0]].position) - center;
+                    const b: Vec = @as(Vec, mesh.vertices.items[tri[1]].position) - center;
+                    const c_pos: Vec = @as(Vec, mesh.vertices.items[tri[2]].position) - center;
+                    const face = cross(b - a, c_pos - a);
+                    try std.testing.expect(@reduce(.Add, face * face) > 1e-6);
+                    const face_normal = unit(face);
+                    // Star-convex cogwheel: every facet normal faces strictly outward from center.
+                    try std.testing.expect(@reduce(.Add, a * face_normal) > 0.20 * r);
+                    volume += @reduce(.Add, a * cross(b, c_pos)) / 6;
+                    var welded_tri: [3]u32 = undefined;
+                    for (tri, 0..) |idx, j| {
+                        const vn: Vec = mesh.vertices.items[idx].normal;
+                        for (0..3) |axis| try std.testing.expectApproxEqAbs(face_normal[axis], vn[axis], 1e-5);
+                        const pos: Vec = mesh.vertices.items[idx].position;
+                        const wid: u32 = found: {
+                            for (welded.items, 0..) |existing, wi| {
+                                const diff = existing - pos;
+                                if (@reduce(.Add, diff * diff) < 1e-8) break :found @intCast(wi);
+                            }
+                            try welded.append(alloc, pos);
+                            break :found @intCast(welded.items.len - 1);
+                        };
+                        welded_tri[j] = wid;
+                    }
+                    for (0..3) |j| {
+                        const x = welded_tri[j];
+                        const y = welded_tri[(j + 1) % 3];
+                        try std.testing.expect(x != y);
+                        const edge = try edges.getOrPut(.{ @min(x, y), @max(x, y) });
+                        if (!edge.found_existing) edge.value_ptr.* = 0;
+                        const direction: u2 = if (x < y) 1 else 2;
+                        try std.testing.expect(edge.value_ptr.* & direction == 0);
+                        edge.value_ptr.* |= direction;
+                    }
+                }
+                try std.testing.expectEqual(@as(usize, 146), welded.items.len);
+                var values = edges.valueIterator();
+                while (values.next()) |value| try std.testing.expectEqual(3, value.*);
+                // Genus-0 closed 2-manifold: V - E + F = 146 - 432 + 288 = 2.
+                try std.testing.expectEqual(@as(usize, 432), edges.count());
+                try std.testing.expect(volume > 12.0 * r * r * r);
+            }
+        }
+    }
+
+    var thick_gear_sim = model.Model.init(0, .tokyo, .gear, 1);
+    thick_gear_sim.setPipeRadius(2.0);
+    thick_gear_sim.freezeAt(9999);
+    var full_gear_mesh: Mesh = .{};
+    defer full_gear_mesh.deinit(alloc);
+    _ = try full_gear_mesh.update(alloc, &thick_gear_sim);
+    const limit = thick_gear_sim.projectionBounds();
+    for (full_gear_mesh.vertices.items) |v| {
+        try std.testing.expect(@reduce(.And, @abs(@as(Vec, v.position)) <= limit));
+    }
+}
+
+test "mesh vertex along coordinates join tubes and elbows without seams" {
+    const alloc = std.testing.allocator;
+    var sim = model.Model.init(2, .classic, .classic, 1);
+    sim.freezeAt(25);
+    var m: Mesh = .{};
+    defer m.deinit(alloc);
+    _ = try m.update(alloc, &sim);
+    var idx: usize = 144; // After initial start sphere.
+    for (sim.events[1..sim.cursor], 1..) |e, k| {
+        const ring0 = m.vertices.items[idx .. idx + 8];
+        const ring1 = m.vertices.items[idx + 8 .. idx + 16];
+        for (ring0) |v| try std.testing.expectApproxEqAbs(ring0[0].along, v.along, 1e-4);
+        for (ring1) |v| try std.testing.expectApproxEqAbs(ring1[0].along, v.along, 1e-4);
+        try std.testing.expect(ring1[0].along > ring0[0].along);
+        idx += 16;
+        if (e.kind == .elbow) {
+            const elbow_start = m.vertices.items[idx].along;
+            const elbow_end = m.vertices.items[idx + 32].along;
+            try std.testing.expectApproxEqAbs(ring1[0].along, elbow_start, 1e-4);
+            try std.testing.expectApproxEqAbs(e.along + 1.00001, elbow_end, 1e-4);
+            idx += 40;
+            if (k + 1 < sim.cursor and sim.events[k + 1].kind != .start) {
+                try std.testing.expectApproxEqAbs(elbow_end, m.vertices.items[idx].along, 1e-4);
+            }
+        } else if (e.kind == .end) {
+            idx += 144;
+        }
     }
 }

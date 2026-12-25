@@ -46,7 +46,7 @@ newline-terminated commands (up to 4096 bytes before the newline), and read
 the replies on `--status-fd` alongside the readiness events:
 
 ```text
-STYLE 1 theme=sunset camera=orbit camera-speed=1.5 finish=metallic speed=2.0 pipes=4 radius=1.25 joints=crystal wireframe=on glow=on
+STYLE 1 theme=sunset camera=orbit camera-speed=1.5 finish=metallic speed=2.0 pipes=4 radius=1.25 joints=gear wireframe=on glow=on pulse=1.2
 RESET 2 seed=42
 STYLE 3 speed=99
 ```
@@ -54,9 +54,9 @@ STYLE 3 speed=99
 The replies are `OK 1`, `OK 2`, and `ERR 3 InvalidSpeed`. Sequence numbers
 are echoed as written. STYLE applies all supplied keys together or none of
 them, and keeps omitted values (`theme`, `joints`, `camera`, `camera-speed`,
-`finish`, `speed`, `pipes`, `radius`, `wireframe`, `glow`). `wireframe` and
+`finish`, `speed`, `pipes`, `radius`, `wireframe`, `glow`, `pulse`). `wireframe` and
 `glow` accept `on|off`, `true|false`, or `1|0`; `radius` accepts `0.5..2.0`;
-`camera-speed` accepts `0.25..4.0`. STYLE preserves the grown route. Changes to
+`camera-speed` accepts `0.25..4.0`; `pulse` accepts `0.0..2.0`. STYLE preserves the grown route. Changes to
 `joints` and `radius` update the visible geometry, while `pipes` changes how
 unbuilt sections are scheduled. RESET replans with the supplied seed, or the
 current seed if omitted, and honors the configured `--freeze-at`. Neither
@@ -83,7 +83,7 @@ line is ignored.
 - `--finish glossy` (default) keeps each theme's original shading. `matte`
   gives the pipes soft ceramic lighting; `metallic` uses sharper reflections
   and more contrast at the edges. Both keep each pipe and fitting's colors.
-- `--wireframe` renders the 3D pipe lattice, crystal joints, and Utah Teapots as crisp
+- `--wireframe` renders the 3D pipe lattice, crystal and gear joints, and Utah Teapots as crisp
   OpenGL wireframe edges with brightened line shading. It works in live
   wallpaper/screensaver mode, `--preview-live`, `--render-frames`,
   `--export-still-png`, and live `STYLE wireframe=on|off` updates.
@@ -92,6 +92,13 @@ line is ignored.
   extra render passes when disabled. It works across
   solid and `--wireframe` modes, all playback/export targets, and live
   `STYLE glow=on|off` updates.
+- `--pulse 0.0..2.0` sends luminous energy rings in each pipe's palette colors
+  traveling smoothly along the pipe length. It defaults to `0.0`, which skips
+  the wave calculation so existing renders stay unchanged when omitted. Audio
+  energy and beat kicks boost ring brightness and speed when `--audio`,
+  `--beat-clock`, `--audio-wav`, or `--test-beat` is active. It works across
+  live Wayland playback, `--preview-live`, `--render-frames`,
+  `--export-still-png`, and live `STYLE pulse=...` updates.
 - `--pipe-count 1..8` grows up to that many pipes in each batch (default `1`,
   the original sequential growth). Each growth tick adds a starting ball or
   one segment per active pipe. A pipe ends at a dead end or its seeded 110–200
@@ -102,8 +109,12 @@ line is ignored.
   legacy teapots. `teapot` keeps the varied elbows and balls and replaces about
   14% of the remaining elbows with the Utah Teapot. `crystal` places faceted
   jewel joints with flat faces and sharp highlights
-  at every pipe corner. `--theme` changes colors and finishes without changing
-  the walk:
+  at every pipe corner. `gear` places extruded 12-tooth cogwheels with beveled
+  central hubs at every pipe corner.
+- `--list-themes` prints all 16 available theme names to stdout, one per line,
+  and exits without opening Wayland or EGL. It must be passed as a standalone
+  flag without other options. `--theme` changes colors and
+  finishes without changing the walk:
   - `classic` (default): Windows 95 colors and the original lighting.
   - `jade`: Osaka Jade colors and the original lighting.
   - `everforest`: Everforest Dark Medium colors with matte finishes and cream fittings.
@@ -116,9 +127,13 @@ line is ignored.
   - `amber`: warm CRT P3 amber, phosphor gold, burnt amber and cathode bronze with champagne fittings.
   - `vapor`: vaporwave aqua, neon pink, synth violet and seafoam mint with pastel sunset-chrome fittings.
   - `aurora`: northern lights emerald, glacial cyan, polar violet, boreal teal and lilac with glacial-silver fittings.
+  - `catppuccin`: Catppuccin Mocha pastel teal, lavender, peach, pink and mauve with rosewater-pearl fittings.
+  - `gruvbox`: warm amber, olive green, terracotta, bright gold and sage aqua with cream-brass fittings.
+  - `dracula`: purple, neon pink, electric cyan, mint green and twilight indigo with moonlight-chrome fittings.
+  - `rosepine`: dusty rose, pine teal, seaglass foam, iris lavender and crimson rose with brushed rose-gold fittings.
 - `--freeze-at N` stops at N segments or the end of the first scene, whichever
   comes first. Frozen surfaces redraw only on configuration changes unless
-  audio reactivity was explicitly enabled; then only the lighting changes.
+  `--pulse` or audio reactivity was explicitly enabled; then only the lighting changes.
 - `--no-msaa` requests exactly zero samples instead of 4× multisampling.
   If EGL cannot create the 4× configuration, context or surface, the engine
   releases those resources and retries once with a verified zero-sample config.
@@ -194,7 +209,7 @@ Read one ASCII line `paperpipes-live/1 <width> <height> rgba8\n`, then read
 top-to-bottom row order, like a decoded PNG. There are no per-frame headers
 or delimiters. Logs go to stderr. Preview accepts the same theme, joints,
 seed, speed, camera speed, pipe radius, pipe count, camera, finish, wireframe,
-glow, beat clock, test beat, and MSAA switches as wallpaper mode, but rejects real audio capture and
+glow, pulse, beat clock, test beat, and MSAA switches as wallpaper mode, but rejects real audio capture and
 `--status-fd`, `--output`, `--screensaver`, `--export-still-png`, `--freeze-at`,
 and `--frame-rate`. Use `--fps` to set the preview frame rate.
 
@@ -221,7 +236,7 @@ video; FFmpeg reads and muxes the audio separately:
     -i kick.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest pipes.mp4
 ```
 
-Offline render accepts the scene style, wireframe, glow, speed, camera speed,
+Offline render accepts the scene style, wireframe, glow, pulse, speed, camera speed,
 pipe radius, pipe count, and MSAA options,
 and can use `--test-beat` instead of a WAV. It rejects Wayland capture and
 controls, `--beat-clock`, `--freeze-at`, `--frame-rate`, PNG export, and live preview. Closing

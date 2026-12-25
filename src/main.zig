@@ -19,18 +19,32 @@ const alloc = std.heap.c_allocator;
 const eq = std.mem.eql;
 const usage =
     \\paperpipes [--screensaver] [--output NAME] [--frame-rate FPS] [--status-fd FD [--live-control]]
+    \\paperpipes --list-themes
     \\paperpipes --export-still-png WIDTH HEIGHT > still.png
     \\paperpipes --preview-live [--width PX] [--height PX] [--fps 1..60] [--frames N]
     \\paperpipes --render-frames WxH [--fps 1..240] [--audio-wav PATH] [--duration SECONDS] [--raw-rgba]
-    \\  [--seed U64] [--joints classic|mixed|teapot|crystal]
-    \\  [--theme classic|jade|everforest|cyber|copper|mono|nord|sunset|tokyo|amber|vapor|aurora]
-    \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic] [--wireframe] [--glow]
+    \\  [--seed U64] [--joints classic|mixed|teapot|crystal|gear]
+    \\  [--theme classic|jade|everforest|cyber|copper|mono|nord|sunset|tokyo|amber|vapor|aurora|catppuccin|gruvbox|dracula|rosepine]
+    \\  [--camera static|orbit|drift] [--finish glossy|matte|metallic] [--wireframe] [--glow] [--pulse 0.0..2.0]
     \\  [--speed 0.25..4.0] [--camera-speed 0.25..4.0] [--pipe-radius 0.5..2.0] [--pipe-count 1..8] [--no-msaa]
     \\  [--freeze-at N] (wallpaper or still only)
     \\  [--audio [--audio-source desktop|mic] | --test-beat] (capture is Wayland only)
     \\  [--beat-clock [PORT]] (loopback UDP PAPERBEAT/1, default 41920; merges with --audio)
     \\
 ;
+const theme_list = blk: {
+    var out: []const u8 = "";
+    for (std.enums.values(model.Theme)) |t| out = out ++ @tagName(t) ++ "\n";
+    break :blk out;
+};
+fn writeAll(fd: posix.fd_t, bytes: []const u8) !void {
+    var rest = bytes;
+    while (rest.len != 0) {
+        const n = try posix.write(fd, rest);
+        if (n == 0) return error.WriteZero;
+        rest = rest[n..];
+    }
+}
 const default_fps = 30;
 const PreviewOptions = struct {
     size: gl.Size = .{ .w = 384, .h = 216 },
@@ -65,6 +79,7 @@ fn positive(comptime T: type, value: []const u8, max: T, comptime err: anyerror)
     return n;
 }
 const Options = struct {
+    list_themes: bool = false,
     overlay: bool = false,
     output: ?[]const u8 = null,
     status_fd: ?i32 = null,
@@ -78,6 +93,7 @@ const Options = struct {
     finish: model.Finish = .glossy,
     wireframe: bool = false,
     glow: bool = false,
+    pulse: f32 = model.default_pulse,
     audio_mode: AudioMode = .silent,
     beat_clock: ?u16 = null,
     size: ?gl.Size = null,
@@ -90,6 +106,12 @@ const Options = struct {
     msaa: bool = true,
 
     fn parse(args: []const []const u8) !Options {
+        for (args) |arg| {
+            if (eq(u8, arg, "--list-themes")) {
+                if (args.len != 1) return error.ConflictingListThemesOptions;
+                return .{ .list_themes = true };
+            }
+        }
         var o: Options = .{};
         var preview: PreviewOptions = .{};
         var preview_live = false;
@@ -192,6 +214,8 @@ const Options = struct {
                 o.camera_speed = try model.parseCameraSpeed(value);
             } else if (eq(u8, key, "--pipe-radius")) {
                 o.pipe_radius = try model.parsePipeRadius(value);
+            } else if (eq(u8, key, "--pulse")) {
+                o.pulse = try model.parsePulse(value);
             } else if (eq(u8, key, "--pipe-count")) {
                 o.pipe_count = try positive(u4, value, model.max_pipe_count, error.InvalidPipeCount);
             } else if (eq(u8, key, "--width")) {
@@ -604,7 +628,8 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
         } else if (status.input) |input| {
             updateReaction(&sim.reaction, &reaction_gen, input.reaction());
         }
-        const animated = growing or beat or clock_active;
+        const pulsing = sim.pulse > 0;
+        const animated = growing or beat or clock_active or pulsing;
         const now = timer.read();
         const tick = now >= deadline;
         var active = false;
@@ -626,14 +651,20 @@ fn live(opts: Options, sim: *model.Model, m: *Mesh, status: *Status) !void {
             // accept a frame, block until the compositor wakes us.
             if (o.pending != null and !o.dirty) continue;
             if (!active and tick and deadline != 0) {
+                const active_speed = if (status.controls) |session| session.speed else opts.speed;
                 if (beat) {
                     beat_seconds += seconds;
                     updateReaction(&sim.reaction, &reaction_gen, audio.testBeat(beat_seconds));
                 }
-                if (growing) sim.advance(clock_growth_boost, seconds, if (status.controls) |session| session.speed else opts.speed);
+                if (growing) {
+                    sim.advance(clock_growth_boost, seconds, active_speed);
+                } else if (pulsing) {
+                    sim.advancePulse(seconds, active_speed);
+                    reaction_gen +%= 1;
+                }
             }
             active = true;
-            if ((o.dirty or tick) and o.needsFrame(growing, reaction_gen)) {
+            if ((o.dirty or tick) and o.needsFrame(growing or pulsing, reaction_gen)) {
                 try o.render(&r, m, sim, reaction_gen);
                 drew = true;
                 if (opts.status_fd != null and !o.committed) {
@@ -749,6 +780,7 @@ const CaptureTimeline = struct {
 
     fn advance(t: *CaptureTimeline, sim: *model.Model, frame: u64, fps: f64, speed: f64) void {
         sim.advanceCamera(1 / fps, speed);
+        sim.advancePulse(1 / fps, speed);
         // Both capture modes use the absolute frame timestamp. Accumulating
         // fractional ticks can miss a step when the total is just below an integer.
         const next: u64 = @intFromFloat(@as(f64, @floatFromInt(frame * default_fps)) * speed / fps);
@@ -880,6 +912,10 @@ pub fn main() !u8 {
         std.debug.print("{s}", .{usage});
         return if (err == error.Help) 0 else 2;
     };
+    if (opts.list_themes) {
+        try writeAll(posix.STDOUT_FILENO, theme_list);
+        return 0;
+    }
     if (opts.status_fd) |fd| {
         // Check before signalfd or Wayland can reuse an unopened descriptor.
         const flags = std.os.linux.fcntl(fd, posix.F.GETFL, 0);
@@ -924,6 +960,7 @@ pub fn main() !u8 {
     sim.finish = opts.finish;
     sim.wireframe = opts.wireframe;
     sim.glow = opts.glow;
+    sim.pulse = opts.pulse;
     if (sim.camera == .orbit) sim.phase = 0.52;
     if (opts.audio_mode == .test_beat) sim.reaction = audio.testBeat(0);
     var m: Mesh = .{};
@@ -1087,8 +1124,8 @@ test "MSAA context and surface failures retry once without losing the scene" {
     }
 }
 
-test "CLI accepts all twelve themes" {
-    for ([_][]const u8{ "classic", "jade", "everforest", "cyber", "copper", "mono", "nord", "sunset", "tokyo", "amber", "vapor", "aurora" }, std.enums.values(model.Theme)) |name, theme| {
+test "CLI accepts all sixteen themes" {
+    for ([_][]const u8{ "classic", "jade", "everforest", "cyber", "copper", "mono", "nord", "sunset", "tokyo", "amber", "vapor", "aurora", "catppuccin", "gruvbox", "dracula", "rosepine" }, std.enums.values(model.Theme)) |name, theme| {
         try std.testing.expectEqual(theme, (try Options.parse(&.{ "--theme", name })).theme);
     }
 }
@@ -1284,4 +1321,75 @@ test "CLI validates --joints crystal, --pipe-radius, --camera-speed, and --glow 
         try std.testing.expectError(error.InvalidPipeRadius, Options.parse(&.{ "--pipe-radius", bad }));
     for ([_][]const u8{ "0.24", "4.01", "0", "-0.5", "nan", "inf", "-inf", "1e999", "1_0", "hi", "" }) |bad|
         try std.testing.expectError(error.InvalidCameraSpeed, Options.parse(&.{ "--camera-speed", bad }));
+}
+
+test "CLI validates --joints gear, --pulse, and --list-themes across all modes" {
+    const defaults = try Options.parse(&.{});
+    try std.testing.expect(!defaults.list_themes and defaults.pulse == 0.0);
+
+    const listed = try Options.parse(&.{"--list-themes"});
+    try std.testing.expect(listed.list_themes);
+    var lines = std.mem.tokenizeScalar(u8, theme_list, '\n');
+    var count: usize = 0;
+    for (std.enums.values(model.Theme)) |expected| {
+        const name = lines.next() orelse return error.MissingThemeLine;
+        try std.testing.expectEqualStrings(@tagName(expected), name);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 16), count);
+    try std.testing.expect(lines.next() == null);
+    try std.testing.expectError(error.ConflictingListThemesOptions, Options.parse(&.{ "--list-themes", "--list-themes" }));
+    for ([_][]const []const u8{
+        &.{ "--theme", "tokyo" },
+        &.{ "--joints", "gear" },
+        &.{ "--seed", "7" },
+        &.{"--no-msaa"},
+        &.{"--wireframe"},
+        &.{"--glow"},
+        &.{ "--pulse", "1.0" },
+        &.{ "--speed", "1.5" },
+        &.{ "--camera", "orbit" },
+        &.{ "--camera-speed", "2.0" },
+        &.{ "--pipe-radius", "1.5" },
+        &.{ "--pipe-count", "4" },
+        &.{ "--finish", "matte" },
+        &.{"--screensaver"},
+        &.{ "--output", "DP-1" },
+        &.{ "--frame-rate", "30" },
+        &.{ "--freeze-at", "10" },
+        &.{ "--export-still-png", "64", "64" },
+        &.{"--preview-live"},
+        &.{ "--render-frames", "64x64" },
+        &.{ "--status-fd", "3" },
+        &.{"--audio"},
+        &.{"--test-beat"},
+        &.{"--beat-clock"},
+        &.{"--help"},
+    }) |other| {
+        var forward: [5][]const u8 = undefined;
+        forward[0] = "--list-themes";
+        @memcpy(forward[1..][0..other.len], other);
+        try std.testing.expectError(error.ConflictingListThemesOptions, Options.parse(forward[0 .. 1 + other.len]));
+
+        var reverse: [5][]const u8 = undefined;
+        @memcpy(reverse[0..other.len], other);
+        reverse[other.len] = "--list-themes";
+        try std.testing.expectError(error.ConflictingListThemesOptions, Options.parse(reverse[0 .. other.len + 1]));
+    }
+
+    for ([_][]const []const u8{
+        &.{ "--joints", "gear", "--theme", "catppuccin", "--pulse", "0" },
+        &.{ "--status-fd", "3", "--live-control", "--joints", "gear", "--theme", "gruvbox", "--pulse", "1.2" },
+        &.{ "--preview-live", "--joints", "gear", "--theme", "dracula", "--pulse", "2.0", "--glow" },
+        &.{ "--render-frames", "320x180", "--joints", "gear", "--theme", "tokyo", "--pulse", "1.2", "--test-beat" },
+        &.{ "--export-still-png", "64", "64", "--joints", "gear", "--theme", "rosepine", "--pulse", "0.75" },
+    }) |args| {
+        const o = try Options.parse(args);
+        try std.testing.expectEqual(model.Joints.gear, o.joints);
+        try std.testing.expect(o.pulse >= 0.0 and o.pulse <= 2.0);
+    }
+
+    try std.testing.expectError(error.MissingValue, Options.parse(&.{"--pulse"}));
+    for ([_][]const u8{ "-0.01", "2.01", "-1", "nan", "inf", "-inf", "1e999", "1_0", "on", "" }) |bad|
+        try std.testing.expectError(error.InvalidPulse, Options.parse(&.{ "--pulse", bad }));
 }

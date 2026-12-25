@@ -80,9 +80,10 @@ def client(*args, disconnect=False, full=False):
 
 def live_style():
     read, write = os.pipe()
-    with os.fdopen(read, "rb", buffering=0) as status:
+    with os.fdopen(read, "rb", buffering=0) as status, tempfile.TemporaryFile() as log:
         with process(sys.argv[1], "--status-fd", str(write), "--live-control", "--seed", "7",
-                     "--freeze-at", "250", pass_fds=(write,), stdin=sp.PIPE) as child:
+                     "--freeze-at", "250", pass_fds=(write,), stdin=sp.PIPE, stderr=log,
+                     env=dict(os.environ, WAYLAND_DEBUG="client")) as child:
             os.close(write)
 
             def expect(reply):
@@ -131,12 +132,33 @@ def live_style():
             output(b, "disable")
             output(b, "enable")
             await_frame(b, lambda f: f == lit[b])
-            send(b"STYLE 7 joints=classic radius=1 camera-speed=1 glow=off", b"OK 7")
+            send(b"STYLE 7 theme=catppuccin joints=gear pulse=1.2", b"OK 7")
+            geared = {name: await_frame(name, lambda f: f != lit[name]) for name in (a, b)}
+            send(b"STYLE 8 theme=dracula pulse=2.5", b"ERR 8 InvalidPulse")
+            send(b"STYLE 9 theme=classic joints=classic radius=1 camera-speed=1 glow=off pulse=0", b"OK 9")
             for name in (a, b):
                 await_frame(name, lambda f: f == original[name])
+
+            # Toggle pulse alone on the frozen scene: verify successive animated
+            # frames differ, then disable pulse=0 and verify exact restore + idle.
+            send(b"STYLE 10 pulse=1.2", b"OK 10")
+            pulse_1 = {name: await_frame(name, lambda f: f != original[name]) for name in (a, b)}
+            pulse_2 = {name: await_frame(name, lambda f: f != pulse_1[name] and f != original[name]) for name in (a, b)}
+            for name in (a, b):
+                await_frame(name, lambda f: f != pulse_2[name] and f != pulse_1[name])
+            send(b"STYLE 11 pulse=0", b"OK 11")
+            for name in (a, b):
+                await_frame(name, lambda f: f == original[name])
+            time.sleep(0.10)
+            quiet_offset = log.tell()
+            time.sleep(0.25)
+            idle_trace = os.pread(log.fileno(), log.tell() - quiet_offset, quiet_offset)
+            assert b".commit()" not in idle_trace and b".attach(" not in idle_trace, idle_trace[-1000:]
+            assert all(snap(name) == original[name] for name in (a, b))
+
             child.stdin.close()
             assert child.wait(timeout=5) == 0
-            print("live STYLE: crystal, radius, glow off/on, invalid STYLE, output reconnect and exact visual restore on two outputs", flush=True)
+            print("live STYLE: crystal, gear, isolated frozen pulse animation + idle restore, radius, glow off/on, invalid STYLE, output reconnect and exact visual restore on two outputs", flush=True)
 
 
 signal.signal(signal.SIGTERM, interrupt)

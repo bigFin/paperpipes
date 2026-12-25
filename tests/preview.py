@@ -172,6 +172,55 @@ def test_crystal_glow_parity():
     print("camera-speed endpoints preserve opening poses and change only moving-camera streams")
 
 
+def test_gear_pulse_and_themes():
+    listed = run("--list-themes").decode().splitlines()
+    assert listed == [
+        "classic", "jade", "everforest", "cyber", "copper", "mono", "nord", "sunset",
+        "tokyo", "amber", "vapor", "aurora", "catppuccin", "gruvbox", "dracula", "rosepine",
+    ], listed
+    for bad in (("--list-themes", "--list-themes"), ("--list-themes", "--theme", "tokyo"),
+                ("--theme", "tokyo", "--list-themes"), ("--no-msaa", "--list-themes")):
+        res = sp.run([BIN, *bad], env=ENV, capture_output=True, timeout=10)
+        assert res.returncode == 2 and res.stdout == b"" and b"ConflictingListThemesOptions" in res.stderr, bad
+
+    for cw, ch in ((640, 360), (360, 640)):
+        for cam in CAMERAS:
+            edge_rgba = png_rgba(run("--seed", "0", "--joints", "gear", "--pipe-radius", "2",
+                                     "--camera", cam, "--freeze-at", "74",
+                                     "--export-still-png", str(cw), str(ch)))
+            assert lit_pixels(edge_rgba) > 1000
+            stride = cw * 4
+            top = edge_rgba[:stride]
+            bottom = edge_rgba[(ch - 1) * stride:]
+            left = b"".join(edge_rgba[y * stride:y * stride + 3] for y in range(ch))
+            right = b"".join(edge_rgba[(y + 1) * stride - 4:(y + 1) * stride - 1] for y in range(ch))
+            assert not any(top[:cw * 4:4]) and not any(top[1:cw * 4:4]) and not any(top[2:cw * 4:4]), (cw, ch, cam, "top")
+            assert not any(bottom[:cw * 4:4]) and not any(bottom[1:cw * 4:4]) and not any(bottom[2:cw * 4:4]), (cw, ch, cam, "bottom")
+            assert not any(left) and not any(right), (cw, ch, cam, "sides")
+    w, h, count = 97, 65, 12
+    base = ("--seed", "7", "--theme", "tokyo", "--joints", "gear", "--camera", "orbit", "--no-msaa")
+    clean = run("--render-frames", f"{w}x{h}", "--fps", "30", "--duration", "0.4", "--raw-rgba", *base)
+    zero = run("--render-frames", f"{w}x{h}", "--fps", "30", "--duration", "0.4", "--raw-rgba", *base, "--pulse", "0.0")
+    assert clean == zero, "pulse 0.0 must preserve existing render byte-for-byte"
+    pulsed = run("--render-frames", f"{w}x{h}", "--fps", "30", "--duration", "0.4", "--raw-rgba", *base, "--pulse", "1.2")
+    preview = frames(run("--preview-live", "--width", str(w), "--height", str(h), "--fps", "30",
+                         "--frames", str(count), *base, "--pulse", "1.2"), w, h, count)
+    assert b"".join(preview) == pulsed and pulsed != clean
+    assert preview[0] == png_rgba(run("--export-still-png", str(w), str(h), "--freeze-at", "0", *base, "--pulse", "1.2"))
+    beat_pulsed = run("--render-frames", f"{w}x{h}", "--fps", "30", "--duration", "0.4", "--raw-rgba",
+                      *base, "--pulse", "1.2", "--test-beat")
+    assert sum(pulsed) > sum(clean) and sum(beat_pulsed[:w * h * 4]) > sum(pulsed[:w * h * 4])
+
+    means = set()
+    for theme in ("catppuccin", "gruvbox", "dracula", "rosepine"):
+        rgba = png_rgba(run("--seed", "7", "--theme", theme, "--joints", "gear", "--pulse", "1.2",
+                            "--export-still-png", "160", "90"))
+        assert lit_pixels(rgba) > 100
+        means.add(tuple(sum(rgba[i::4]) for i in range(3)))
+    assert len(means) == 4
+    print(f"list-themes (16), gear+tokyo+pulse 1.2 parity, pulse 0.0 identity, and 4 new curated themes verified")
+
+
 def test_beat():
     width, height, count = 192, 108, 32
     style = (*SPEC, "--camera", "static", "--finish", "matte")
@@ -278,6 +327,7 @@ if __name__ == "__main__":
         test_baseline(Path(sys.argv[2]).resolve())
     test_preview_controls()
     test_crystal_glow_parity()
+    test_gear_pulse_and_themes()
     test_beat()
     test_stream()
     test_orientation_and_pace()

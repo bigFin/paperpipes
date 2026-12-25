@@ -1,13 +1,14 @@
 #version 330 core
     // SPDX-License-Identifier: GPL-3.0-only
     in vec3 N, base, eye;
-    in float audioAlong;
+    in float audioAlong, pipeAlong;
     flat in vec2 surfaceFinish;
     uniform vec2 resolution;
     uniform float removal;
     uniform int finishMode;
     uniform int wireframeMode;
     uniform int glowMode;
+    uniform float uPulse, uPulsePhase;
     uniform float uAudioEnergy, uAudioKick;
     out vec4 pixel;
     vec3 ggx(vec3 color, vec3 n, vec3 v, vec3 l, float metal, float rough){
@@ -37,6 +38,21 @@
           float spec=pow(max(0.0,dot(n,normalize(l+v))),18.0);
           outColor+=neon*(0.06+0.34*rim)+mix(neon,vec3(1.0),0.35)*(0.14*spec);
         }
+      }
+      if(uPulse>0.0){
+        vec3 v=normalize(eye);
+        float peak=max(base.r,max(base.g,base.b));
+        vec3 vivid=mix(base,base/max(peak,0.15),0.55);
+        float theta=pipeAlong*0.2617994-uPulsePhase;
+        float wave=0.5+0.5*cos(theta);
+        float packet=pow(wave,6.0);
+        float wake=pow(0.5+0.5*cos(theta+0.42),4.0);
+        float core=pow(wave,18.0);
+        float rim=pow(1.0-max(0.0,dot(n,v)),2.0);
+        float gain=uPulse*(1.0+uAudioEnergy*0.35+uAudioKick*1.15);
+        vec3 ring=(vivid*(0.32*packet+0.14*wake+0.24*packet*rim)
+                  +mix(vivid,vec3(1.0),0.42)*(0.30*core))*gain;
+        outColor+=ring/(vec3(1.0)+0.45*ring);
       }
       if(uAudioEnergy==0.0 && uAudioKick==0.0) return outColor;
       vec3 v=normalize(eye);
