@@ -1,0 +1,94 @@
+name: Release new version
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+env:
+  ENGINE: paperpipes
+  SMOKE_ARG: --list-themes
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Setup Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      # NOTE: We need this because otherwise the build fails with:
+      #
+      #    bwrap: setting up uid map: Permission denied
+      - name: Disable AppArmor unprivileged userns restriction
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build the project
+        run: nix build '.#foreign'
+
+      - name: Install Ubuntu smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils libwayland-client0 libwayland-egl1 libegl1 libgl1 libpng16-16t64
+
+      - name: Check ELF, package release, and smoke-test the extracted binary
+        shell: bash
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || 'dry-run' }}
+        run: |
+          elf=$(LC_ALL=C readelf -lWd "result/bin/$ENGINE")
+          runtime=$(awk '/^[[:space:]]*INTERP[[:space:]]|Requesting program interpreter:|\((RPATH|RUNPATH|NEEDED)\)/' <<< "$elf")
+          printf '%s\n' "$runtime"
+          if ! grep -Eq '^[[:space:]]*\[Requesting program interpreter: /lib64/ld-linux-x86-64\.so\.2\]$' <<< "$runtime"; then
+            echo "Expected the x86_64 host glibc interpreter" >&2
+            exit 1
+          fi
+          if [[ "$runtime" == *'/nix/store/'* ]]; then
+            echo "ELF runtime metadata refers to the Nix store" >&2
+            exit 1
+          fi
+          if grep -Eiq '\(NEEDED\).*pipewire' <<< "$runtime"; then
+            echo "ELF depends on PipeWire" >&2
+            exit 1
+          fi
+          echo "ELF gate passed"
+
+          work=$(mktemp -d "$RUNNER_TEMP/release-check.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          release="$RUNNER_TEMP/release"
+          archive="$ENGINE-$TAG-linux-x86_64.tar.gz"
+          mkdir -p "$release" "$work/extracted"
+          install -Dm755 "result/bin/$ENGINE" "$work/stage/bin/$ENGINE"
+          install -m644 README.md LICENSE "$work/stage/"
+          install -Dm644 "result/share/licenses/$ENGINE/utf8proc-LICENSE.md" "$work/stage/licenses/utf8proc-LICENSE.md"
+          tar -C "$work/stage" -czf "$release/$archive" "bin/$ENGINE" README.md LICENSE licenses/utf8proc-LICENSE.md
+          (
+            cd "$release"
+            sha256sum "$archive" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          tar -xzf "$release/$archive" -C "$work/extracted"
+          cd "$work/extracted"
+          env -i PATH=/usr/bin:/bin HOME="$PWD" LC_ALL=C "./bin/$ENGINE" "$SMOKE_ARG"
+
+      - name: Create new version as draft
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            ${{ runner.temp }}/release/${{ env.ENGINE }}-${{ github.ref_name }}-linux-x86_64.tar.gz
+            ${{ runner.temp }}/release/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true
